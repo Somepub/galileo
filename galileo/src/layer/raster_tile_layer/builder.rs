@@ -99,10 +99,7 @@ impl RasterTileLayerBuilder {
             messenger: None,
             cache: CacheType::None,
             offline_mode: false,
-            attribution: Some(Attribution::new(
-                "© OpenStreetMap contributors".to_string(),
-                Some("https://www.openstreetmap.org/copyright".to_string()),
-            )),
+            attribution: None,
         }
     }
 

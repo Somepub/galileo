@@ -60,6 +60,14 @@ impl Map {
         &mut self.layers
     }
 
+    /// Adds a new layer to the map.
+    pub fn add_layer<T: Layer + 'static>(&mut self, layer: std::sync::Arc<parking_lot::RwLock<T>>) {
+        self.layers.push(layer);
+        if let Some(messenger) = &self.messenger {
+            messenger.request_redraw();
+        }
+    }
+
     /// Changes the view of the map to the given one.
     pub fn set_view(&mut self, view: MapView) {
         self.view = view;
