@@ -1,12 +1,13 @@
 //! Galileo map widget for EGUI framework. See [`EguiMap`].
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use egui::load::SizedTexture;
 use egui::{Event, Image, ImageSource, Sense, TextureId, Ui, Vec2};
-use egui_wgpu::wgpu::{FilterMode, TextureView};
 use egui_wgpu::RenderState;
+use egui_wgpu::wgpu::{FilterMode, TextureView};
 use galileo::control::{
     EventProcessor, MapController, MouseButton, RawUserEvent, TouchEvent, UserEventHandler,
 };
@@ -147,6 +148,8 @@ pub struct EguiMapState {
     event_processor: EventProcessor,
     messenger: MapStateMessenger,
     map_ready: bool,
+    last_physical_size: Option<[u32; 2]>,
+    last_pixels_per_point: Option<f32>,
 }
 
 impl<'a> EguiMapState {
@@ -185,7 +188,12 @@ impl<'a> EguiMapState {
             render_state.queue.clone(),
             size,
         );
-        renderer.set_horizon_options(options.horizon_options);
+        let horizon = if cfg!(target_os = "android") {
+            None
+        } else {
+            options.horizon_options
+        };
+        renderer.set_horizon_options(horizon);
 
         let texture = renderer
             .get_target_texture_view()
@@ -212,6 +220,8 @@ impl<'a> EguiMapState {
             event_processor,
             messenger,
             map_ready: false,
+            last_physical_size: None,
+            last_pixels_per_point: None,
         }
     }
 
@@ -229,6 +239,23 @@ impl<'a> EguiMapState {
         let (rect, response) = ui.allocate_exact_size(logical_size, Sense::click_and_drag());
 
         let renderer_size = self.renderer.size().cast::<f32>();
+
+        let physical_w = (logical_size.x * pixels_per_point).round().max(1.0) as u32;
+        let physical_h = (logical_size.y * pixels_per_point).round().max(1.0) as u32;
+
+        let needs_resize = if cfg!(target_os = "android") {
+            let new_size = [physical_w, physical_h];
+            let changed = self.last_physical_size != Some(new_size);
+            if changed {
+                self.last_physical_size = Some(new_size);
+            }
+            changed
+        } else {
+            let renderer_size_f = self.renderer.size().cast::<f32>();
+            let physical_size = (logical_size * pixels_per_point);
+            physical_size[0] != renderer_size_f.width()
+                || physical_size[1] != renderer_size_f.height()
+        };
 
         let attributions = self.collect_attributions();
         if attributions.is_some() {
@@ -249,9 +276,16 @@ impl<'a> EguiMapState {
 
         self.map.animate();
 
-        if physical_size[0] != renderer_size.width() || physical_size[1] != renderer_size.height() {
+        if needs_resize {
             self.map_ready = true;
+
+            // This is the expensive call that:
+            // - calls self.renderer.resize(...)
+            // - creates a new TextureView
+            // - calls register_native_texture(...)
+            // - logs "Using filter mode"
             self.resize_map(logical_size, pixels_per_point);
+
             self.map
                 .set_view(self.map.view().with_dpi_scale_factor(pixels_per_point));
         }
@@ -342,10 +376,17 @@ impl<'a> EguiMapState {
         self.map.set_size(logical_size_f64);
 
         // Resize the renderer to physical size (accounting for pixel density)
-        let physical_size = Size::new(
-            (logical_size.x * pixels_per_point) as u32,
-            (logical_size.y * pixels_per_point) as u32,
-        );
+        let physical_size = if cfg!(target_os = "android") {
+            Size::new(
+                (logical_size.x * pixels_per_point).round().max(1.0) as u32,
+                (logical_size.y * pixels_per_point).round().max(1.0) as u32,
+            )
+        } else {
+            Size::new(
+                (logical_size.x * pixels_per_point) as u32,
+                (logical_size.y * pixels_per_point) as u32,
+            )
+        };
         self.renderer.resize(physical_size);
 
         // After renderer is resized, a new texture is created, so we need to update its id that we
@@ -478,7 +519,12 @@ impl Messenger for MapStateMessenger {
     fn request_redraw(&self) {
         log::trace!("Redraw requested");
         if !self.requires_redraw.swap(true, Ordering::Relaxed) {
-            self.context.request_repaint();
+            if cfg!(target_os = "android") {
+                self.context
+                    .request_repaint_after(Duration::from_millis(100));
+            } else {
+                self.context.request_repaint();
+            }
         }
     }
 }
