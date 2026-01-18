@@ -149,7 +149,8 @@ pub struct EguiMapState {
     messenger: MapStateMessenger,
     map_ready: bool,
     last_physical_size: Option<[u32; 2]>,
-    last_pixels_per_point: Option<f32>,
+    pending_physical_size: Option<[u32; 2]>,
+    pending_size_streak: u8,
 }
 
 impl<'a> EguiMapState {
@@ -221,7 +222,8 @@ impl<'a> EguiMapState {
             messenger,
             map_ready: false,
             last_physical_size: None,
-            last_pixels_per_point: None,
+            pending_physical_size: None,
+            pending_size_streak: 0,
         }
     }
 
@@ -234,22 +236,57 @@ impl<'a> EguiMapState {
     pub fn render(&mut self, ui: &mut egui::Ui) {
         let logical_size = ui.available_size().floor();
         let pixels_per_point = ui.ctx().pixels_per_point();
-        let physical_size = logical_size * pixels_per_point;
 
         let (rect, response) = ui.allocate_exact_size(logical_size, Sense::click_and_drag());
 
-        let renderer_size = self.renderer.size().cast::<f32>();
+        let logical_for_resize = if cfg!(target_os = "android") {
+            rect.size()
+        } else {
+            logical_size
+        };
 
-        let physical_w = (logical_size.x * pixels_per_point).round().max(1.0) as u32;
-        let physical_h = (logical_size.y * pixels_per_point).round().max(1.0) as u32;
+        let physical_w = (logical_for_resize.x * pixels_per_point).round().max(1.0) as u32;
+        let physical_h = (logical_for_resize.y * pixels_per_point).round().max(1.0) as u32;
+
+        if cfg!(target_os = "android") {
+            log::debug!(
+                "sizes: available={:?}, rect={:?}, ppp={}",
+                logical_size,
+                rect.size(),
+                pixels_per_point
+            );
+        }
 
         let needs_resize = if cfg!(target_os = "android") {
             let new_size = [physical_w, physical_h];
-            let changed = self.last_physical_size != Some(new_size);
-            if changed {
-                self.last_physical_size = Some(new_size);
+
+            // Ignore obviously-not-final sizes (prevents "resize to 1x1 then blur forever")
+            // Tune these thresholds as needed.
+            let big_enough = new_size[0] >= 200 && new_size[1] >= 200;
+
+            if !big_enough {
+                self.pending_physical_size = None;
+                self.pending_size_streak = 0;
+                false
+            } else {
+                // Require the same size for 2 consecutive frames before resizing.
+                if self.pending_physical_size == Some(new_size) {
+                    self.pending_size_streak = self.pending_size_streak.saturating_add(1);
+                } else {
+                    self.pending_physical_size = Some(new_size);
+                    self.pending_size_streak = 1;
+                }
+
+                let stable = self.pending_size_streak >= 2;
+                let changed = self.last_physical_size != Some(new_size);
+
+                if stable && changed {
+                    self.last_physical_size = Some(new_size);
+                    true
+                } else {
+                    false
+                }
             }
-            changed
         } else {
             let renderer_size_f = self.renderer.size().cast::<f32>();
             let physical_size = (logical_size * pixels_per_point);
@@ -283,8 +320,8 @@ impl<'a> EguiMapState {
             // - calls self.renderer.resize(...)
             // - creates a new TextureView
             // - calls register_native_texture(...)
-            // - logs "Using filter mode"
-            self.resize_map(logical_size, pixels_per_point);
+            // - logs "Using filter mode" (spam)
+            self.resize_map(logical_for_resize, pixels_per_point);
 
             self.map
                 .set_view(self.map.view().with_dpi_scale_factor(pixels_per_point));
@@ -297,6 +334,8 @@ impl<'a> EguiMapState {
         if self.requires_redraw.swap(false, Ordering::Relaxed) {
             self.draw();
         }
+
+        let renderer_size = self.renderer.size().cast::<f32>();
 
         Image::new(ImageSource::Texture(SizedTexture::new(
             self.texture_id,
@@ -367,7 +406,7 @@ impl<'a> EguiMapState {
     }
 
     fn resize_map(&mut self, logical_size: Vec2, pixels_per_point: f32) {
-        log::trace!(
+        log::debug!(
             "Resizing map to logical size: {logical_size:?}, pixels_per_point: {pixels_per_point}"
         );
 
@@ -387,6 +426,17 @@ impl<'a> EguiMapState {
                 (logical_size.y * pixels_per_point) as u32,
             )
         };
+        if cfg!(target_os = "android") {
+            log::debug!(
+                "resize_map: logical={:?} ppp={} => physical={}x{} renderer_now={:?}",
+                logical_size,
+                pixels_per_point,
+                physical_size.width(),
+                physical_size.height(),
+                self.renderer.size(),
+            );
+        }
+
         self.renderer.resize(physical_size);
 
         // After renderer is resized, a new texture is created, so we need to update its id that we

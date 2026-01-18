@@ -198,10 +198,27 @@ impl TileSchema {
             .lods
             .partition_point(|&resolution| resolution >= adj_resolution);
         let index = index.min(self.lods.len() - 1);
-        Some(Lod {
+
+        // Android-only: bias to one level sharper (higher z) to reduce blur on high-DPI.
+        #[cfg(target_os = "android")]
+        let index = (index + 1).min(self.lods.len() - 1);
+
+        let lod = Lod {
             resolution: self.lods[index],
             z_index: index as u32,
-        })
+        };
+
+        #[cfg(target_os = "android")]
+        log::debug!(
+            "TileSchema::select_lod req_res={} adj_res={} -> index={} z={} lod_res={}",
+            resolution,
+            adj_resolution,
+            index,
+            lod.z_index,
+            lod.resolution
+        );
+
+        Some(lod)
     }
 
     fn iter_tiles_over_bbox(
