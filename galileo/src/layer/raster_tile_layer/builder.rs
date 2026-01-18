@@ -88,6 +88,8 @@ impl RasterTileLayerBuilder {
     pub fn new_osm() -> Self {
         Self {
             loader_type: LoaderType::Rest(Box::new(|index| {
+                #[cfg(target_os = "android")]
+                log::debug!("OSM tile request z={} x={} y={}", index.z, index.x, index.y);
                 format!(
                     "https://tile.openstreetmap.org/{}/{}/{}.png",
                     index.z, index.x, index.y
