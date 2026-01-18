@@ -1,13 +1,13 @@
 //! Galileo map widget for EGUI framework. See [`EguiMap`].
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::load::SizedTexture;
 use egui::{Event, Image, ImageSource, Sense, TextureId, Ui, Vec2};
-use egui_wgpu::RenderState;
 use egui_wgpu::wgpu::{FilterMode, TextureView};
+use egui_wgpu::RenderState;
 use galileo::control::{
     EventProcessor, MapController, MouseButton, RawUserEvent, TouchEvent, UserEventHandler,
 };
@@ -260,8 +260,6 @@ impl<'a> EguiMapState {
         let needs_resize = if cfg!(target_os = "android") {
             let new_size = [physical_w, physical_h];
 
-            // Ignore obviously-not-final sizes (prevents "resize to 1x1 then blur forever")
-            // Tune these thresholds as needed.
             let big_enough = new_size[0] >= 200 && new_size[1] >= 200;
 
             if !big_enough {
@@ -320,7 +318,6 @@ impl<'a> EguiMapState {
             // - calls self.renderer.resize(...)
             // - creates a new TextureView
             // - calls register_native_texture(...)
-            // - logs "Using filter mode" (spam)
             self.resize_map(logical_for_resize, pixels_per_point);
 
             self.map
@@ -452,7 +449,7 @@ impl<'a> EguiMapState {
         } else {
             FilterMode::Nearest
         };
-        log::info!("Using filter mode: {filter_mode:?}");
+        log::debug!("Using filter mode: {filter_mode:?}");
 
         let texture_id = self
             .egui_render_state
