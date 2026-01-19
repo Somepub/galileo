@@ -209,7 +209,7 @@ impl TileSchema {
         };
 
         #[cfg(target_os = "android")]
-        log::debug!(
+        log::trace!(
             "TileSchema::select_lod req_res={} adj_res={} -> index={} z={} lod_res={}",
             resolution,
             adj_resolution,
