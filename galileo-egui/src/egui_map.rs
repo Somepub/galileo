@@ -249,7 +249,7 @@ impl<'a> EguiMapState {
         let physical_h = (logical_for_resize.y * pixels_per_point).round().max(1.0) as u32;
 
         if cfg!(target_os = "android") {
-            log::debug!(
+            log::trace!(
                 "sizes: available={:?}, rect={:?}, ppp={}",
                 logical_size,
                 rect.size(),

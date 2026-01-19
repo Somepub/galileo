@@ -901,7 +901,7 @@ impl Canvas for WgpuCanvas<'_> {
 
     fn draw_bundles(&mut self, bundles: &[super::BundleToDraw], options: RenderOptions) {
         if bundles.is_empty() {
-            log::debug!("Requested drawing of 0 bundles");
+            log::trace!("Requested drawing of 0 bundles");
             return;
         }
 
