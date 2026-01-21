@@ -257,6 +257,8 @@ impl<'a> EguiMapState {
             );
         }
 
+        // Android resizes every frame, so we need to check if the size has changed
+        // This is probably a quick fix and need thorough testing to find out the root cause
         let needs_resize = if cfg!(target_os = "android") {
             let new_size = [physical_w, physical_h];
 
@@ -267,7 +269,6 @@ impl<'a> EguiMapState {
                 self.pending_size_streak = 0;
                 false
             } else {
-                // Require the same size for 2 consecutive frames before resizing.
                 if self.pending_physical_size == Some(new_size) {
                     self.pending_size_streak = self.pending_size_streak.saturating_add(1);
                 } else {
@@ -403,7 +404,7 @@ impl<'a> EguiMapState {
     }
 
     fn resize_map(&mut self, logical_size: Vec2, pixels_per_point: f32) {
-        log::debug!(
+        log::trace!(
             "Resizing map to logical size: {logical_size:?}, pixels_per_point: {pixels_per_point}"
         );
 
@@ -412,6 +413,7 @@ impl<'a> EguiMapState {
         self.map.set_size(logical_size_f64);
 
         // Resize the renderer to physical size (accounting for pixel density)
+        // Not sure if this correct approach for Android
         let physical_size = if cfg!(target_os = "android") {
             Size::new(
                 (logical_size.x * pixels_per_point).round().max(1.0) as u32,
@@ -424,7 +426,7 @@ impl<'a> EguiMapState {
             )
         };
         if cfg!(target_os = "android") {
-            log::debug!(
+            log::trace!(
                 "resize_map: logical={:?} ppp={} => physical={}x{} renderer_now={:?}",
                 logical_size,
                 pixels_per_point,

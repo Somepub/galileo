@@ -199,7 +199,9 @@ impl TileSchema {
             .partition_point(|&resolution| resolution >= adj_resolution);
         let index = index.min(self.lods.len() - 1);
 
-        // Android-only: bias to one level sharper (higher z) to reduce blur on high-DPI.
+        // Android very blurry and still is
+        // A quick hack to make it less blurry
+        // Find out wtf is wrong and fix this
         #[cfg(target_os = "android")]
         let index = (index + 1).min(self.lods.len() - 1);
 
