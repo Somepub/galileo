@@ -568,12 +568,7 @@ impl Messenger for MapStateMessenger {
     fn request_redraw(&self) {
         log::trace!("Redraw requested");
         if !self.requires_redraw.swap(true, Ordering::Relaxed) {
-            if cfg!(target_os = "android") {
-                self.context
-                    .request_repaint_after(Duration::from_millis(100));
-            } else {
-                self.context.request_repaint();
-            }
+            self.context.request_repaint();
         }
     }
 }
