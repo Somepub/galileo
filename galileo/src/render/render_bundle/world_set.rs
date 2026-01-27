@@ -114,30 +114,49 @@ impl WorldRenderSet {
         self.buffer_size += image.byte_size() + std::mem::size_of::<ImageVertex>() * 4;
 
         let index = self.add_image_to_store(image);
+
+        // half-texel inset (helps sampling but did not fully fix seams)
+        let w = self.image_store[index].width() as f32;
+        let h = self.image_store[index].height() as f32;
+        let u0 = 0.5 / w;
+        let v0 = 0.5 / h;
+        let u1 = 1.0 - 0.5 / w;
+        let v1 = 1.0 - 0.5 / h;
+
+        // Used AI here since I dont know how to fix this own my own :(
+        // Expand quad by 1 pixel outward to avoid gaps between tiles after projection
+        // (the vertex shader converts `offset` into clip-space pixel offsets)
+        // You can tune `expand_px` (0.5..2.0) depending on results.
+        let expand_px = 1.0_f32;
+
         let vertices = [
             ImageVertex {
+                // bottom-left
                 position: [vertices[0].x() as f32, vertices[0].y() as f32],
                 opacity,
-                tex_coords: [0.0, 1.0],
-                offset: [0.0, 0.0],
+                tex_coords: [u0, v1],
+                offset: [-expand_px, -expand_px],
             },
             ImageVertex {
+                // top-left
                 position: [vertices[1].x() as f32, vertices[1].y() as f32],
                 opacity,
-                tex_coords: [0.0, 0.0],
-                offset: [0.0, 0.0],
+                tex_coords: [u0, v0],
+                offset: [-expand_px, expand_px],
             },
             ImageVertex {
+                // bottom-right (was vertices[3] originally)
                 position: [vertices[3].x() as f32, vertices[3].y() as f32],
                 opacity,
-                tex_coords: [1.0, 1.0],
-                offset: [0.0, 0.0],
+                tex_coords: [u1, v1],
+                offset: [expand_px, -expand_px],
             },
             ImageVertex {
+                // top-right (was vertices[2] originally)
                 position: [vertices[2].x() as f32, vertices[2].y() as f32],
                 opacity,
-                tex_coords: [1.0, 0.0],
-                offset: [0.0, 0.0],
+                tex_coords: [u1, v0],
+                offset: [expand_px, expand_px],
             },
         ];
 
