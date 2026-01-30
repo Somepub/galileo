@@ -52,6 +52,8 @@ strfmt = { workspace = true }
 thiserror = { workspace = true }
 web-time = { workspace = true, features = ["serde"] }
 winit = { workspace = true, default-features = true, features = ["rwh_06"], optional = true }
+short-uuid = "0.2.1"
+uuid = { version = "1.20.0", features = ["v5"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
@@ -128,4 +130,3 @@ required-features = ["geojson"]
 
 [lints]
 workspace = true
-
