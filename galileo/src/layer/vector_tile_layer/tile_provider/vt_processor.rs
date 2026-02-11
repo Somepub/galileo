@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use galileo_mvt::{MvtFeature, MvtGeometry, MvtPolygon, MvtTile};
 use galileo_types::cartesian::{CartesianPoint2d, Point3, Rect, Vector2};
 use galileo_types::impls::{ClosedContour, Polygon};
@@ -82,6 +84,8 @@ impl VtProcessor {
                                             style,
                                             Vector2::default(),
                                             false,
+                                            true,
+                                            Some(Duration::from_millis(100)),
                                         );
                                     }
                                 }

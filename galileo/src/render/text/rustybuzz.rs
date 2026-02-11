@@ -179,10 +179,17 @@ impl GlyphPathBuilder {
         let vertex_constructor = GlyphVertexConstructor { offset, color };
         let mut tessellator = StrokeTessellator::new();
         let mut buffers: VertexBuffers<GlyphVertex, u32> = VertexBuffers::new();
+
+        let opts = StrokeOptions::default()
+            .with_line_width(width)
+            .with_line_join(lyon::tessellation::LineJoin::Round)
+            .with_start_cap(lyon::tessellation::LineCap::Round)
+            .with_end_cap(lyon::tessellation::LineCap::Round);
+
         if tessellator
             .tessellate(
                 &self.builder.build(),
-                &StrokeOptions::default().with_line_width(width),
+                &opts,
                 &mut BuffersBuilder::new(&mut buffers, vertex_constructor),
             )
             .is_ok()

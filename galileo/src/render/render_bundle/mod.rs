@@ -1,6 +1,7 @@
 //! [`RenderBundle`] is used to store primitives and prepare them for rendering with the rendering backend.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use galileo_types::cartesian::{CartesianPoint3d, Point2, Vector2};
 use galileo_types::contour::Contour;
@@ -97,13 +98,74 @@ impl RenderBundle {
         style: &TextStyle,
         offset: Vector2<f32>,
         attach_to_map: bool,
+        hide_on_overlay: bool,
+        animation_on: Option<Duration>,
     ) where
         N: AsPrimitive<f32>,
         P: CartesianPoint3d<Num = N>,
     {
         if attach_to_map {
             self.world_set.add_label(position, text, style, offset);
-        } else if let Some(set) = ScreenRenderSet::new_from_label(position, text, style, offset) {
+        } else if let Some(set) = ScreenRenderSet::new_from_label(
+            position,
+            text,
+            style,
+            offset,
+            hide_on_overlay,
+            animation_on,
+        ) {
+            self.screen_sets.push(set);
+        }
+    }
+
+    /// Adds a shape to the screen set bundle.
+    pub fn add_screen_shape<N, P>(
+        &mut self,
+        position: &P,
+        shape: &[(f32, f32)],
+        scale_px: f32,
+        fill_rgba: [u8; 4],
+        outline: Option<(f32, [u8; 4])>,
+        offset: Vector2<f32>,
+        hide_on_overlay: bool,
+    ) where
+        N: AsPrimitive<f32>,
+        P: CartesianPoint3d<Num = N>,
+    {
+        if let Some(set) = ScreenRenderSet::new_from_shape(
+            position,
+            shape,
+            scale_px,
+            fill_rgba,
+            outline,
+            offset,
+            hide_on_overlay,
+        ) {
+            self.screen_sets.push(set);
+        }
+    }
+
+    /// Adds a circle to the screen set bundle.
+    pub fn add_screen_circle<N, P>(
+        &mut self,
+        position: &P,
+        radius_px: f32,
+        fill_rgba: [u8; 4],
+        outline: Option<(f32, [u8; 4])>,
+        offset: Vector2<f32>,
+        hide_on_overlay: bool,
+    ) where
+        N: AsPrimitive<f32>,
+        P: CartesianPoint3d<Num = N>,
+    {
+        if let Some(set) = ScreenRenderSet::new_from_circle(
+            position,
+            radius_px,
+            fill_rgba,
+            outline,
+            offset,
+            hide_on_overlay,
+        ) {
             self.screen_sets.push(set);
         }
     }
