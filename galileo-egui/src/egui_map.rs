@@ -2,7 +2,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use egui::load::SizedTexture;
 use egui::{Event, Image, ImageSource, Sense, TextureId, Ui, Vec2};
@@ -305,8 +304,66 @@ impl<'a> EguiMapState {
                 });
         }
 
+        // Fix desktop (win) beep problem with keyboard focus
         if self.event_processor.is_dragging() || response.hovered() {
-            let events = ui.input(|input_state| input_state.events.clone());
+            let wants_kb = ui.ctx().wants_keyboard_input();
+
+            if wants_kb {
+                let clicked_map = ui.input(|input_state| {
+                    input_state.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::PointerButton {
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    })
+                });
+
+                if clicked_map {
+                    if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
+                        ui.ctx().memory_mut(|m| m.surrender_focus(focused));
+                    }
+                }
+            }
+
+            let events = ui.input(|input_state| {
+                input_state
+                    .events
+                    .iter()
+                    .filter(|e| {
+                        if matches!(e, egui::Event::PointerMoved(_)) {
+                            return true;
+                        }
+
+                        if wants_kb {
+                            return matches!(
+                                e,
+                                egui::Event::PointerButton {
+                                    button: egui::PointerButton::Primary,
+                                    pressed: true,
+                                    ..
+                                } | egui::Event::PointerButton {
+                                    button: egui::PointerButton::Primary,
+                                    pressed: false,
+                                    ..
+                                }
+                            );
+                        }
+
+                        matches!(
+                            e,
+                            egui::Event::PointerButton { .. }
+                                | egui::Event::MouseWheel { .. }
+                                | egui::Event::Touch { .. }
+                        )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+
             self.process_events(&events, [-rect.left(), -rect.top()]);
         }
 

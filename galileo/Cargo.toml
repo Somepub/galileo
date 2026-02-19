@@ -12,7 +12,7 @@ readme = "../README.md"
 exclude = ["examples"]
 
 [features]
-default = ["wgpu", "serde", "winit", "_tests", "rustybuzz", "image", "reqwest-default-tls"]
+default = ["wgpu", "serde", "winit", "_tests", "rustybuzz", "image"]
 wgpu = ["dep:wgpu", "raw-window-handle"]
 geojson = ["dep:geojson", "galileo-types/geojson"]
 rustybuzz = ["dep:rustybuzz"]
@@ -78,7 +78,7 @@ doctest = false
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 font-kit = { workspace = true }
 maybe-sync = { workspace = true, features = ["sync"] }
-reqwest = { workspace = true, default-features = false, features = ["rustls"] }
+reqwest = { workspace = true, default-features = false, features = ["rustls-tls-webpki-roots"] }
 tokio = { workspace = true, default-features = true, features = ["macros", "rt", "rt-multi-thread"] }
 wgpu = { workspace = true, default-features = true, optional = true }
 
