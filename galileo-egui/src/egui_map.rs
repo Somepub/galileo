@@ -287,7 +287,7 @@ impl<'a> EguiMapState {
             }
         } else {
             let renderer_size_f = self.renderer.size().cast::<f32>();
-            let physical_size = (logical_size * pixels_per_point);
+            let physical_size = logical_size * pixels_per_point;
             physical_size[0] != renderer_size_f.width()
                 || physical_size[1] != renderer_size_f.height()
         };
