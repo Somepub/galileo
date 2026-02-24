@@ -180,4 +180,15 @@ impl RenderBundle {
             self.screen_sets.push(set);
         }
     }
+
+    /// Number of world-space poly vertices currently in the bundle.
+    pub fn world_vertex_count(&self) -> usize {
+        self.world_set.poly_vertex_count()
+    }
+
+    /// Shift world-space poly vertex positions starting from `start_index` by `offset`.
+    /// Used to center geometry around a local origin for f32 precision, then shift back.
+    pub fn offset_world_vertices(&mut self, start_index: usize, offset: [f32; 2]) {
+        self.world_set.offset_poly_vertices(start_index, offset);
+    }
 }

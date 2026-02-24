@@ -317,6 +317,20 @@ impl WorldRenderSet {
             (self.poly_tessellation.indices.len() - start_index_count) * size_of::<u32>();
     }
 
+    /// Number of poly vertices currently in the tessellation buffer.
+    pub fn poly_vertex_count(&self) -> usize {
+        self.poly_tessellation.vertices.len()
+    }
+
+    /// Shift all poly vertex positions starting from `start_index` by `offset`.
+    /// Used to center geometry for f32 precision, then shift back.
+    pub fn offset_poly_vertices(&mut self, start_index: usize, offset: [f32; 2]) {
+        for v in &mut self.poly_tessellation.vertices[start_index..] {
+            v.position[0] += offset[0];
+            v.position[1] += offset[1];
+        }
+    }
+
     fn tessellate_polygon<N, P, Poly>(
         polygon: &Poly,
         paint: &PolygonPaint,
