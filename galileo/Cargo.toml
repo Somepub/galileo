@@ -12,7 +12,7 @@ readme = "../README.md"
 exclude = ["examples"]
 
 [features]
-default = ["wgpu", "serde", "winit", "_tests", "rustybuzz", "image"]
+default = ["wgpu", "winit", "_tests", "rustybuzz", "image"]
 wgpu = ["dep:wgpu", "raw-window-handle"]
 geojson = ["dep:geojson", "galileo-types/geojson"]
 rustybuzz = ["dep:rustybuzz"]
