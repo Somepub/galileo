@@ -18,8 +18,6 @@ use crate::tile_schema::{TileIndex, WrappingTileIndex};
 
 const IMAGE_CACHE_SIZE: usize = 5000;
 
-const IMAGE_CACHE_SIZE: usize = 5000;
-
 /// Provider of tlies for a [`RusterTileLayer`](super::RasterTileLayer).
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]

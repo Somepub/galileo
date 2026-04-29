@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use either::Either;
 use galileo_mvt::{MvtFeature, MvtGeometry, MvtLayer, MvtPolygon, MvtTile};
 use galileo_types::cartesian::{CartesianPoint2d, Point3, Rect, Vector2};
@@ -112,6 +114,8 @@ impl VtProcessor {
                                                 style,
                                                 Vector2::default(),
                                                 false,
+                                                true,
+                                                Some(Duration::from_millis(100)),
                                             );
                                         }
                                     }
