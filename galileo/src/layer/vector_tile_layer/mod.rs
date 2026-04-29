@@ -7,26 +7,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use galileo_mvt::{MvtFeature, MvtGeometry};
+use galileo_types::MultiPolygon;
 use galileo_types::cartesian::{CartesianPoint2d, Point2, Point3, Vector2};
 use galileo_types::geometry::CartesianGeometry2d;
 use galileo_types::impls::{ClosedContour, Polygon};
-use galileo_types::MultiPolygon;
 use parking_lot::Mutex;
 pub use vector_tile::VectorTile;
 
+use crate::expr::{ColorExpr, EmptyExprFeature, ExprView};
+use crate::layer::Layer;
 use crate::layer::attribution::Attribution;
 use crate::layer::vector_tile_layer::style::VectorTileStyle;
 use crate::layer::vector_tile_layer::tile_provider::{VectorTileProvider, VtStyleId};
-use crate::layer::Layer;
 use crate::messenger::Messenger;
 use crate::render::render_bundle::RenderBundle;
 use crate::render::{BundleToDraw, Canvas, PackedBundle, PolygonPaint, RenderOptions};
 use crate::tile_schema::{TileIndex, TileSchema};
 use crate::view::MapView;
-use crate::Color;
 
 mod builder;
-pub mod expressions;
 pub mod style;
 pub mod tile_provider;
 mod vector_tile;
@@ -54,9 +53,9 @@ impl std::fmt::Debug for VectorTileLayer {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 struct PreviousBackground {
-    color: Color,
+    color: ColorExpr,
     replaced_at: web_time::Instant,
 }
 
@@ -93,7 +92,7 @@ impl Layer for VectorTileLayer {
         }
     }
 
-    fn set_messenger(&mut self, messenger: Box<dyn Messenger>) {
+    fn set_messenger(&mut self, messenger: Arc<dyn Messenger>) {
         self.tile_provider.set_messenger(messenger);
     }
 
@@ -160,8 +159,12 @@ impl VectorTileLayer {
         }
     }
 
-    fn fade_in_time(&self) -> Duration {
-        Duration::from_millis(300)
+    fn fade_in_duration(&self) -> Duration {
+        self.displayed_tiles.fade_in_duration()
+    }
+
+    fn set_fade_in_duration(&mut self, fade_in_duration: Duration) {
+        self.displayed_tiles.set_fade_in_duration(fade_in_duration);
     }
 
     /// Change style of the layer and redraw it.
@@ -169,7 +172,7 @@ impl VectorTileLayer {
         let new_style_id = self.tile_provider.add_style(style);
         if let Some(curr_style) = self.tile_provider.get_style(self.style_id) {
             *self.prev_background.lock() = Some(PreviousBackground {
-                color: curr_style.background,
+                color: curr_style.background.clone(),
                 replaced_at: web_time::Instant::now(),
             });
         }
@@ -264,26 +267,30 @@ impl VectorTileLayer {
         );
         let style = self.tile_provider.get_style(self.style_id)?;
 
+        let lod = self.tile_schema.select_lod(view.resolution())?;
+        let expr_view = ExprView {
+            resolution: lod.resolution,
+            z_index: Some(lod.z_index),
+        };
+
         let mut prev_background = self.prev_background.lock();
-        let color = match *prev_background {
+        let new_color = style.background.eval(&EmptyExprFeature, expr_view)?;
+        let color = match &*prev_background {
             Some(prev) => {
                 let k = web_time::Instant::now()
                     .duration_since(prev.replaced_at)
                     .as_secs_f32()
-                    / self.fade_in_time().as_secs_f32();
+                    / self.fade_in_duration().as_secs_f32();
 
                 if k >= 1.0 {
                     *prev_background = None;
-                    style.background
+                    new_color
                 } else {
-                    prev.color.blend(
-                        style
-                            .background
-                            .with_alpha((style.background.a() as f32 * k) as u8),
-                    )
+                    let prev_color = prev.color.eval(&EmptyExprFeature, expr_view)?;
+                    prev_color.blend(new_color.with_alpha((new_color.a() as f32 * k) as u8))
                 }
             }
-            None => style.background,
+            None => new_color,
         };
 
         bundle.add_polygon(&bounds, &PolygonPaint { color }, view.resolution());

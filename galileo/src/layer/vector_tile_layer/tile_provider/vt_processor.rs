@@ -1,19 +1,19 @@
-use std::time::Duration;
-
-use galileo_mvt::{MvtFeature, MvtGeometry, MvtPolygon, MvtTile};
+use either::Either;
+use galileo_mvt::{MvtFeature, MvtGeometry, MvtLayer, MvtPolygon, MvtTile};
 use galileo_types::cartesian::{CartesianPoint2d, Point3, Rect, Vector2};
 use galileo_types::impls::{ClosedContour, Polygon};
 use galileo_types::{Contour, MultiContour, MultiPolygon, Polygon as PolygonTrait};
 use num_traits::ToPrimitive;
 use regex::Regex;
 
+use crate::TileSchema;
 use crate::error::GalileoError;
+use crate::expr::ExprView;
 use crate::layer::vector_tile_layer::style::{StyleRule, VectorTileLabelSymbol, VectorTileStyle};
 use crate::render::point_paint::{PointPaint, PointShape};
 use crate::render::render_bundle::RenderBundle;
 use crate::render::{LinePaint, PolygonPaint};
 use crate::tile_schema::TileIndex;
-use crate::TileSchema;
 
 /// Data processor that decodes vector tiles.
 pub struct VtProcessor {}
@@ -28,6 +28,21 @@ pub struct VectorTileDecodeContext {
     pub tile_schema: TileSchema,
     /// Render bundle to add render primitives to.
     pub bundle: RenderBundle,
+}
+
+fn get_rule_layers<'a>(
+    rule: &StyleRule,
+    all_rules: &'a [StyleRule],
+    layers: &'a [MvtLayer],
+) -> impl Iterator<Item = &'a MvtLayer> {
+    match &rule.layer_name {
+        Some(layer_name) => Either::Left(layers.iter().find(|l| &l.name == layer_name).into_iter()),
+        None => Either::Right(layers.iter().filter(|l| {
+            !all_rules
+                .iter()
+                .any(|r| r.layer_name.as_ref() == Some(&l.name))
+        })),
+    }
 }
 
 impl VtProcessor {
@@ -59,71 +74,80 @@ impl VtProcessor {
         );
         bundle.world_set.clip_area(&bounds);
 
-        for layer in mvt_tile.layers.iter().rev() {
-            for feature in &layer.features {
-                let Some(rule) = style.get_style_rule(&layer.name, lod_resolution, feature) else {
-                    continue;
-                };
+        for rule in &style.rules {
+            if rule.max_resolution.is_some_and(|v| v < lod_resolution) {
+                continue;
+            }
 
-                match &feature.geometry {
-                    MvtGeometry::Point(points) => {
-                        let Some(paint) =
-                            Self::get_point_symbol(rule, lod_resolution, feature, tile_schema)
-                        else {
-                            continue;
-                        };
+            if rule.min_resolution.is_some_and(|v| v > lod_resolution) {
+                continue;
+            }
 
-                        for point in points {
-                            let position = Self::transform_point(point, tile_resolution);
-                            match &paint.shape {
-                                PointShape::Label { text, style } => {
-                                    if !text.is_empty() {
-                                        bundle.add_label(
-                                            &position,
-                                            text,
-                                            style,
-                                            Vector2::default(),
-                                            false,
-                                            true,
-                                            Some(Duration::from_millis(100)),
-                                        );
+            for layer in get_rule_layers(rule, &style.rules, &mvt_tile.layers) {
+                for feature in &layer.features {
+                    if !rule.applies(feature, tile_resolution, index.z) {
+                        continue;
+                    }
+
+                    let expr_view = ExprView {
+                        resolution: lod_resolution,
+                        z_index: Some(index.z),
+                    };
+
+                    match &feature.geometry {
+                        MvtGeometry::Point(points) => {
+                            let Some(paint) = Self::get_point_symbol(rule, feature, expr_view)
+                            else {
+                                continue;
+                            };
+
+                            for point in points {
+                                let position = Self::transform_point(point, tile_resolution);
+                                match &paint.shape {
+                                    PointShape::Label { text, style } => {
+                                        if !text.is_empty() {
+                                            bundle.add_label(
+                                                &position,
+                                                text,
+                                                style,
+                                                Vector2::default(),
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        bundle.add_point(&position, &paint, lod_resolution);
                                     }
                                 }
-                                _ => {
-                                    bundle.add_point(&position, &paint, lod_resolution);
+                            }
+                        }
+                        MvtGeometry::LineString(contours) => {
+                            if let Some(paint) = Self::get_line_symbol(rule, feature, expr_view) {
+                                for contour in contours.contours() {
+                                    bundle.add_line(
+                                        &galileo_types::impls::Contour::new(
+                                            contour
+                                                .iter_points()
+                                                .map(|p| Self::transform_point(&p, tile_resolution))
+                                                .collect(),
+                                            false,
+                                        ),
+                                        &paint,
+                                        lod_resolution,
+                                    );
                                 }
                             }
                         }
-                    }
-                    MvtGeometry::LineString(contours) => {
-                        if let Some(paint) =
-                            Self::get_line_symbol(rule, lod_resolution, feature, tile_schema)
-                        {
-                            for contour in contours.contours() {
-                                bundle.add_line(
-                                    &galileo_types::impls::Contour::new(
-                                        contour
-                                            .iter_points()
-                                            .map(|p| Self::transform_point(&p, tile_resolution))
-                                            .collect(),
-                                        false,
-                                    ),
-                                    &paint,
-                                    lod_resolution,
-                                );
-                            }
-                        }
-                    }
-                    MvtGeometry::Polygon(polygons) => {
-                        if let Some(paint) =
-                            Self::get_polygon_symbol(rule, lod_resolution, feature, tile_schema)
-                        {
-                            for polygon in polygons.polygons() {
-                                bundle.add_polygon(
-                                    &Self::transform_polygon(polygon, tile_resolution),
-                                    &paint,
-                                    lod_resolution,
-                                );
+                        MvtGeometry::Polygon(polygons) => {
+                            if let Some(paint) = Self::get_polygon_symbol(rule, feature, expr_view)
+                            {
+                                for polygon in polygons.polygons() {
+                                    bundle.add_polygon(
+                                        &Self::transform_polygon(polygon, tile_resolution),
+                                        &paint,
+                                        lod_resolution,
+                                    );
+                                }
                             }
                         }
                     }
@@ -136,25 +160,23 @@ impl VtProcessor {
 
     fn get_point_symbol<'a>(
         rule: &'a StyleRule,
-        resolution: f64,
         feature: &MvtFeature,
-        tile_schema: &TileSchema,
+        view: ExprView,
     ) -> Option<PointPaint<'a>> {
         rule.symbol
             .point()
-            .and_then(|symbol| symbol.to_paint(resolution, feature, tile_schema))
+            .and_then(|symbol| symbol.to_paint(feature, view))
             .or_else(|| {
                 rule.symbol
                     .label()
-                    .and_then(|symbol| Self::format_label(symbol, resolution, feature, tile_schema))
+                    .and_then(|symbol| Self::format_label(symbol, feature, view))
             })
     }
 
     fn format_label<'a>(
         label_symbol: &VectorTileLabelSymbol,
-        resolution: f64,
         feature: &MvtFeature,
-        tile_schema: &TileSchema,
+        view: ExprView,
     ) -> Option<PointPaint<'a>> {
         let re = Regex::new("\\{(?<name>.+)}").ok()?;
         let mut text = label_symbol.pattern.to_string();
@@ -170,33 +192,26 @@ impl VtProcessor {
         }
         Some(PointPaint::label_owned(
             text,
-            label_symbol
-                .text_style
-                .clone()
-                .get_value(resolution, tile_schema)?,
+            label_symbol.text_style.clone().get_value(feature, view)?,
         ))
     }
 
-    fn get_line_symbol(
-        rule: &StyleRule,
-        resolution: f64,
-        feature: &MvtFeature,
-        tile_schema: &TileSchema,
-    ) -> Option<LinePaint> {
-        rule.symbol
-            .line()
-            .and_then(|s| s.to_paint(resolution, feature, tile_schema))
+    fn get_line_symbol<'a>(
+        rule: &'a StyleRule,
+        feature: &'a MvtFeature,
+        view: ExprView,
+    ) -> Option<LinePaint<'a>> {
+        rule.symbol.line().and_then(|s| s.to_paint(feature, view))
     }
 
     fn get_polygon_symbol(
         rule: &StyleRule,
-        resolution: f64,
         feature: &MvtFeature,
-        tile_schema: &TileSchema,
+        view: ExprView,
     ) -> Option<PolygonPaint> {
         rule.symbol
             .polygon()
-            .and_then(|s| s.to_paint(resolution, feature, tile_schema))
+            .and_then(|s| s.to_paint(feature, view))
     }
 
     fn transform_polygon(mvt_polygon: &MvtPolygon, tile_resolution: f64) -> Polygon<Point3> {

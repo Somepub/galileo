@@ -1,5 +1,5 @@
 set dotenv-load := true
-export VT_API_KEY := env('VT_API_KEY', "")
+VT_API_KEY := env('VT_API_KEY', "")
 
 [private]
 default:
@@ -13,7 +13,7 @@ run_web_example NAME profile="release":
 
 # Compiles given web example into the folder `target/web_examples/<NAME>`
 [group('Web Examples')]
-build_web_example NAME profile="release" $VT_API_KEY=`echo $VT_API_KEY`:
+build_web_example NAME profile="release" $VT_API_KEY=VT_API_KEY:
   @ echo {{ if VT_API_KEY == "" { "WARNING: VT_API_KEY is not set. Vector tile layers will not work." } else { "VT_API_KEY is set" } }}
 
   rm -rf target/web_examples/{{NAME}}
@@ -100,7 +100,27 @@ get_fonts:
 rt:
   cargo run --example raster_tiles
 
+# Run the maplibre style example. Style file to use can be given as the first argument
+[group('Examples shortcuts')]
+ml style_file="galileo-maplibre/data/maptiler_fmt.json":
+  cargo run -p galileo-maplibre --example maplibre_style -- {{style_file}}
+
+# Serve a MapLibre JS reference map for visual comparison against the Galileo renderer.
+# STYLE_FILE may be a local Maplibre style JSON (with {VT_API_KEY} placeholders).
+[group('Examples shortcuts')]
+mljs STYLE_FILE="galileo-maplibre/data/maptiler_fmt.json" $VT_API_KEY=VT_API_KEY:
+  rm -rf target/mljs
+  mkdir -p target/mljs
+  sed "s/{VT_API_KEY}/$VT_API_KEY/g" {{STYLE_FILE}} > target/mljs/style.json
+  cp galileo-maplibre/maplibre-ref.html target/mljs/index.html
+  cd target/mljs && python3 -m http.server
+
 # Run the vector tiles example
 [group('Examples shortcuts')]
 vt:
   cargo run --example vector_tiles
+
+# Run example NAME
+[group('Example shortcuts')]
+ex NAME:
+  cargo run --example {{NAME}}

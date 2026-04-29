@@ -3,9 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use galileo_types::Polygon;
 use galileo_types::cartesian::{CartesianPoint3d, Point2, Vector2};
 use galileo_types::contour::Contour;
-use galileo_types::Polygon;
 use num_traits::AsPrimitive;
 use screen_set::ScreenRenderSet;
 use serde::{Deserialize, Serialize};
@@ -69,7 +69,7 @@ impl RenderBundle {
     pub fn add_line<N, P, C>(&mut self, line: &C, paint: &LinePaint, min_resolution: f64)
     where
         N: AsPrimitive<f32>,
-        P: CartesianPoint3d<Num = N>,
+        P: CartesianPoint3d<Num = N> + Copy,
         C: Contour<Point = P>,
     {
         self.world_set.add_line(line, paint, min_resolution);
@@ -83,7 +83,7 @@ impl RenderBundle {
         min_resolution: f64,
     ) where
         N: AsPrimitive<f32>,
-        P: CartesianPoint3d<Num = N>,
+        P: CartesianPoint3d<Num = N> + Copy,
         Poly: Polygon,
         Poly::Contour: Contour<Point = P>,
     {

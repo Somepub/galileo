@@ -1,16 +1,19 @@
 //! See [`VectorTileStyle`].
 
-use galileo_mvt::{MvtFeature, MvtGeometry};
+use std::borrow::Cow;
+
+use galileo_mvt::{MvtFeature, MvtValue};
 use serde::{Deserialize, Serialize};
 
-use crate::layer::vector_tile_layer::expressions::StyleValue;
+use crate::Color;
+use crate::expr::{
+    BoolExpr, ColorExpr, ExprFeature, ExprGeometryType, ExprValue, ExprView, NumExpr, TypedExpr,
+};
 use crate::render::point_paint::PointPaint;
 use crate::render::text::{
     FontStyle, FontWeight, HorizontalAlignment, TextStyle, VerticalAlignment,
 };
 use crate::render::{LineCap, LinePaint, PolygonPaint};
-use crate::tile_schema::TileSchema;
-use crate::Color;
 
 /// Style of a vector tile layer. This specifies how each feature in a tile should be rendered.
 ///
@@ -22,100 +25,14 @@ pub struct VectorTileStyle {
     pub rules: Vec<StyleRule>,
 
     /// Background color of tiles.
-    pub background: Color,
-}
-
-impl VectorTileStyle {
-    /// Get a rule for the given feature.
-    pub fn get_style_rule(
-        &self,
-        layer_name: &str,
-        resolution: f64,
-        feature: &MvtFeature,
-    ) -> Option<&StyleRule> {
-        self.rules.iter().find(|&rule| {
-            let correct_geometry_type = match feature.geometry {
-                MvtGeometry::Point(_)
-                    if matches!(
-                        rule.symbol,
-                        VectorTileSymbol::Point(_) | VectorTileSymbol::Label(_)
-                    ) =>
-                {
-                    true
-                }
-                MvtGeometry::LineString(_) if matches!(rule.symbol, VectorTileSymbol::Line(_)) => {
-                    true
-                }
-                MvtGeometry::Polygon(_) if matches!(rule.symbol, VectorTileSymbol::Polygon(_)) => {
-                    true
-                }
-                _ => false,
-            };
-
-            if !correct_geometry_type {
-                return false;
-            }
-
-            if rule.layer_name.as_ref().is_some_and(|v| v != layer_name) {
-                return false;
-            }
-            if rule.max_resolution.is_some_and(|v| v < resolution) {
-                return false;
-            }
-            if rule.min_resolution.is_some_and(|v| v > resolution) {
-                return false;
-            }
-
-            let filter_check_passed = rule.properties.iter().all(|filter| {
-                let value = feature.properties.get(&filter.property_name);
-                match (&filter.operator, value) {
-                    (PropertyFilterOperator::Equal(value), Some(v)) => v.eq_str(value),
-                    (PropertyFilterOperator::NotEqual(value), Some(v)) => !v.eq_str(value),
-                    (PropertyFilterOperator::NotEqual(_), None) => true,
-                    (PropertyFilterOperator::GreaterThan(value), Some(v)) => {
-                        compare_numeric(v, value, |a, b| a > b)
-                    }
-                    (PropertyFilterOperator::LessThan(value), Some(v)) => {
-                        compare_numeric(v, value, |a, b| a < b)
-                    }
-                    (PropertyFilterOperator::GreaterThanOrEqual(value), Some(v)) => {
-                        compare_numeric(v, value, |a, b| a >= b)
-                    }
-                    (PropertyFilterOperator::LessThanOrEqual(value), Some(v)) => {
-                        compare_numeric(v, value, |a, b| a <= b)
-                    }
-                    (PropertyFilterOperator::OneOf(values), Some(v)) => {
-                        values.iter().any(|candidate| v.eq_str(candidate))
-                    }
-                    (PropertyFilterOperator::NotOneOf(values), Some(v)) => {
-                        !values.iter().any(|candidate| v.eq_str(candidate))
-                    }
-                    (PropertyFilterOperator::Exist, Some(_)) => true,
-                    (PropertyFilterOperator::NotExist, None) => true,
-
-                    _ => false,
-                }
-            });
-
-            filter_check_passed
-        })
-    }
-}
-
-fn compare_numeric(a: &galileo_mvt::MvtValue, b: &str, cmp: impl Fn(f64, f64) -> bool) -> bool {
-    if let Some(a_num) = a.as_f64() {
-        if let Ok(b_num) = b.parse::<f64>() {
-            return cmp(a_num, b_num);
-        }
-    }
-
-    false
+    pub background: ColorExpr,
 }
 
 /// A rule that specifies what kind of features can be drawing with the given symbol.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StyleRule {
-    /// If set, a feature must belong to the set layer. If not set, layer is not checked.
+    /// If set, a feature must belong to the set layer. If not set, rule is applied to all layers, that don't have
+    /// a rule (e.g. this will be used as a default style).
     pub layer_name: Option<String>,
     /// If set, the rule will only be applied at resolutions lower than this value.
     pub max_resolution: Option<f64>,
@@ -123,92 +40,55 @@ pub struct StyleRule {
     pub min_resolution: Option<f64>,
     /// Specifies a set of attributes of a feature that must have the given values for this rule to be applied.
     #[serde(default)]
-    pub properties: Vec<PropertyFilter>,
+    pub filter: Option<BoolExpr>,
     /// Symbol to draw a feature with.
     #[serde(default)]
     pub symbol: VectorTileSymbol,
 }
 
-/// A filter that checks if a feature's property matches specific criteria.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PropertyFilter {
-    /// Name of the property to check.
-    pub property_name: String,
-    /// Operator and value(s) to compare the property against.
-    pub operator: PropertyFilterOperator,
+impl StyleRule {
+    /// Returns true, if the rule should be applied for the given feature.
+    pub fn applies(&self, feature: &MvtFeature, resolution: f64, z_index: u32) -> bool {
+        let Some(expr) = &self.filter else {
+            return true;
+        };
+
+        let expr_view = ExprView {
+            resolution,
+            z_index: Some(z_index),
+        };
+
+        expr.eval(feature, expr_view)
+    }
 }
 
-/// Operators for filtering feature properties.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum PropertyFilterOperator {
-    /// Property value must equal the given string.
-    Equal(String),
-    /// Property value must not equal the given string.
-    NotEqual(String),
-    /// Property value (as number) must be greater than the given value.
-    GreaterThan(String),
-    /// Property value (as number) must be less than the given value.
-    LessThan(String),
-    /// Property value (as number) must be greater than or equal to the given value.
-    GreaterThanOrEqual(String),
-    /// Property value (as number) must be less than or equal to the given value.
-    LessThanOrEqual(String),
-    /// Property value must be one of the given values.
-    OneOf(Vec<String>),
-    /// Property value must not be one of the given values.
-    NotOneOf(Vec<String>),
-    /// Property must exist (regardless of value).
-    Exist,
-    /// Property must not exist.
-    NotExist,
-}
+impl ExprFeature for MvtFeature {
+    fn property(&self, property_name: &str) -> ExprValue<'_> {
+        self.properties
+            .get(property_name)
+            .map(|v| v.into())
+            .unwrap_or(ExprValue::Null)
+    }
 
-impl PropertyFilterOperator {
-    /// Parse a property filter operator from a string.
-    ///
-    /// # Arguments
-    ///
-    /// * `s` - The operator string (e.g., "==", "!=", ">", "<", "in", "exist")
-    /// * `rhs` - The right-hand side value(s) to compare against
-    ///
-    /// # Returns
-    ///
-    /// `Some(PropertyFilterOperator)` if the operator is valid, `None` otherwise.
-    pub fn from_str(s: &str, rhs: &str) -> Option<Self> {
-        match s {
-            "==" => Some(Self::Equal(rhs.to_string())),
-            "!=" => Some(Self::NotEqual(rhs.to_string())),
-            ">" => Some(Self::GreaterThan(rhs.to_string())),
-            "<" => Some(Self::LessThan(rhs.to_string())),
-            ">=" => Some(Self::GreaterThanOrEqual(rhs.to_string())),
-            "<=" => Some(Self::LessThanOrEqual(rhs.to_string())),
-            "in" => Some(Self::OneOf(
-                rhs.split(',').map(|s| s.trim().to_string()).collect(),
-            )),
-            "not in" => Some(Self::NotOneOf(
-                rhs.split(',').map(|s| s.trim().to_string()).collect(),
-            )),
-            "exist" => Some(Self::Exist),
-            "not_exist" => Some(Self::NotExist),
-            _ => None,
+    fn geom_type(&self) -> ExprGeometryType {
+        match self.geometry {
+            galileo_mvt::MvtGeometry::Point(_) => ExprGeometryType::Point,
+            galileo_mvt::MvtGeometry::LineString(_) => ExprGeometryType::Line,
+            galileo_mvt::MvtGeometry::Polygon(_) => ExprGeometryType::Polygon,
         }
     }
 }
 
-impl std::fmt::Display for PropertyFilterOperator {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Equal(v) => write!(f, "== {}", v),
-            Self::NotEqual(v) => write!(f, "!= {}", v),
-            Self::GreaterThan(v) => write!(f, "> {}", v),
-            Self::LessThan(v) => write!(f, "< {}", v),
-            Self::GreaterThanOrEqual(v) => write!(f, ">= {}", v),
-            Self::LessThanOrEqual(v) => write!(f, "<= {}", v),
-            Self::OneOf(values) => write!(f, "in [{}]", values.join(", ")),
-            Self::NotOneOf(values) => write!(f, "not in [{}]", values.join(", ")),
-            Self::Exist => write!(f, "exist"),
-            Self::NotExist => write!(f, "not exist"),
+impl<'a> From<&'a MvtValue> for ExprValue<'a> {
+    fn from(value: &'a MvtValue) -> Self {
+        match value {
+            MvtValue::String(v) => Self::String(Cow::Borrowed(v)),
+            MvtValue::Float(v) => Self::Number(*v as f64),
+            MvtValue::Double(v) => Self::Number(*v),
+            MvtValue::Int64(v) => Self::Number(*v as f64),
+            MvtValue::Uint64(v) => Self::Number(*v as f64),
+            MvtValue::Bool(v) => Self::Boolean(*v),
+            MvtValue::Unknown => Self::Null,
         }
     }
 }
@@ -273,21 +153,16 @@ impl VectorTileSymbol {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VectorTilePointSymbol {
     /// Size of the point.
-    pub size: StyleValue<f64>,
+    pub size: NumExpr,
     /// Color of the point.
-    pub color: StyleValue<Color>,
+    pub color: ColorExpr,
 }
 
 impl VectorTilePointSymbol {
-    pub(crate) fn to_paint(
-        &self,
-        current_resolution: f64,
-        _feature: &MvtFeature,
-        tile_schema: &TileSchema,
-    ) -> Option<PointPaint<'_>> {
+    pub(crate) fn to_paint(&self, feature: &MvtFeature, view: ExprView) -> Option<PointPaint<'_>> {
         Some(PointPaint::circle(
-            self.color.get_value(current_resolution, tile_schema)?,
-            self.size.get_value(current_resolution, tile_schema)? as f32,
+            self.color.eval(feature, view)?,
+            self.size.eval(feature, view)? as f32,
         ))
     }
 }
@@ -296,25 +171,28 @@ impl VectorTilePointSymbol {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VectorTileLineSymbol {
     /// Width of the line in pixels.
-    pub width: StyleValue<f64>,
+    pub width: NumExpr,
     /// Color of the line in pixels.
-    pub stroke_color: StyleValue<Color>,
+    pub stroke_color: ColorExpr,
+    /// Parameters of dash array for the line.
+    ///
+    /// Sets length of "dash - gap - dash - ..." of widths of the line. If the specification contains not even number of
+    /// values, the whole pattern is repeated twice when applied.
+    pub dasharray: Option<TypedExpr<Vec<f64>>>,
 }
 
 impl VectorTileLineSymbol {
-    pub(crate) fn to_paint(
-        &self,
-        current_resolution: f64,
-        _feature: &MvtFeature,
-        tile_schema: &TileSchema,
-    ) -> Option<LinePaint> {
+    pub(crate) fn to_paint<'a>(
+        &'a self,
+        feature: &'a MvtFeature,
+        view: ExprView,
+    ) -> Option<LinePaint<'a>> {
         Some(LinePaint {
-            color: self
-                .stroke_color
-                .get_value(current_resolution, tile_schema)?,
-            width: self.width.get_value(current_resolution, tile_schema)?,
+            color: self.stroke_color.eval(feature, view)?,
+            width: self.width.eval(feature, view)?,
             offset: 0.0,
             line_cap: LineCap::Butt,
+            dasharray: self.dasharray.as_ref().and_then(|v| v.eval(feature, view)),
         })
     }
 }
@@ -323,18 +201,13 @@ impl VectorTileLineSymbol {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VectorTilePolygonSymbol {
     /// Color of the fill of polygon.
-    pub fill_color: StyleValue<Color>,
+    pub fill_color: ColorExpr,
 }
 
 impl VectorTilePolygonSymbol {
-    pub(crate) fn to_paint(
-        &self,
-        current_resolution: f64,
-        _feature: &MvtFeature,
-        tile_schema: &TileSchema,
-    ) -> Option<PolygonPaint> {
+    pub(crate) fn to_paint(&self, feature: &MvtFeature, view: ExprView) -> Option<PolygonPaint> {
         Some(PolygonPaint {
-            color: self.fill_color.get_value(current_resolution, tile_schema)?,
+            color: self.fill_color.eval(feature, view)?,
         })
     }
 }
@@ -355,10 +228,10 @@ pub struct VtTextStyle {
     /// Name of the font to use.
     pub font_family: Vec<String>,
     /// Size of the font in pixels.
-    pub font_size: StyleValue<f32>,
+    pub font_size: NumExpr,
     /// Color of the font.
     #[serde(default = "default_font_color_style")]
-    pub font_color: StyleValue<Color>,
+    pub font_color: ColorExpr,
     /// Alignment of label along horizontal axis.
     #[serde(default)]
     pub horizontal_alignment: HorizontalAlignment,
@@ -373,43 +246,39 @@ pub struct VtTextStyle {
     pub style: FontStyle,
     /// Width of the outline around the letters.
     #[serde(default = "default_outline_width_style")]
-    pub outline_width: StyleValue<f32>,
+    pub outline_width: NumExpr,
     /// Color of the outline around the letters.
     #[serde(default = "default_outline_color_style")]
-    pub outline_color: StyleValue<Color>,
+    pub outline_color: ColorExpr,
 }
 
 impl VtTextStyle {
     /// This method returns the value of the struct `TextStyle` on the basis of the
     /// current resolution level.
-    pub fn get_value(self, current_resolution: f64, tile_schema: &TileSchema) -> Option<TextStyle> {
+    pub fn get_value(self, feature: &MvtFeature, view: ExprView) -> Option<TextStyle> {
         Some(TextStyle {
             font_family: self.font_family,
-            font_size: self.font_size.get_value(current_resolution, tile_schema)?,
-            font_color: self.font_color.get_value(current_resolution, tile_schema)?,
+            font_size: self.font_size.eval(feature, view)? as f32,
+            font_color: self.font_color.eval(feature, view)?,
             horizontal_alignment: self.horizontal_alignment,
             vertical_alignment: self.vertical_alignment,
             weight: self.weight,
             style: self.style,
-            outline_width: self
-                .outline_width
-                .get_value(current_resolution, tile_schema)?,
-            outline_color: self
-                .outline_color
-                .get_value(current_resolution, tile_schema)?,
+            outline_width: self.outline_width.eval(feature, view)? as f32,
+            outline_color: self.outline_color.eval(feature, view)?,
         })
     }
 }
 
-fn default_font_color_style() -> StyleValue<Color> {
+fn default_font_color_style() -> ColorExpr {
     Color::BLACK.into()
 }
 
-fn default_outline_color_style() -> StyleValue<Color> {
+fn default_outline_color_style() -> ColorExpr {
     Color::TRANSPARENT.into()
 }
 
-fn default_outline_width_style() -> StyleValue<f32> {
+fn default_outline_width_style() -> NumExpr {
     0.0.into()
 }
 
@@ -437,7 +306,7 @@ mod tests {
             layer_name: None,
             min_resolution: None,
             max_resolution: None,
-            properties: vec![],
+            filter: None,
             symbol: VectorTileSymbol::None,
         };
 

@@ -2,10 +2,10 @@ use galileo_types::cartesian::Point3;
 use galileo_types::geometry::Geom;
 use galileo_types::{MultiPolygon, Polygon};
 
+use crate::Color;
 use crate::layer::feature_layer::symbol::Symbol;
 use crate::render::render_bundle::RenderBundle;
 use crate::render::{LineCap, LinePaint, PolygonPaint};
-use crate::Color;
 
 /// Renders a polygon geometry as a filled polygon with an outline.
 #[derive(Debug, Clone, Copy)]
@@ -78,6 +78,7 @@ impl SimplePolygonSymbol {
                 width: self.stroke_width,
                 offset: self.stroke_offset,
                 line_cap: LineCap::Butt,
+                dasharray: None,
             };
 
             for contour in polygon.iter_contours() {

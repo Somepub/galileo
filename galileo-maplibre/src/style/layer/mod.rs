@@ -70,11 +70,67 @@ pub enum Layer {
     Clip(ClipLayer),
 }
 
+impl Layer {
+    /// The layer's unique identifier.
+    pub fn id(&self) -> &str {
+        match self {
+            Layer::Background(l) => &l.id,
+            Layer::Fill(l) => &l.id,
+            Layer::Line(l) => &l.id,
+            Layer::Symbol(l) => &l.id,
+            Layer::Raster(l) => &l.id,
+            Layer::Circle(l) => &l.id,
+            Layer::FillExtrusion(l) => &l.id,
+            Layer::Heatmap(l) => &l.id,
+            Layer::Hillshade(l) => &l.id,
+            Layer::Sky(l) => &l.id,
+            Layer::Slot(l) => &l.id,
+            Layer::Clip(l) => &l.id,
+        }
+    }
+
+    /// The name of the source this layer draws from, if any.
+    pub fn source(&self) -> Option<&str> {
+        match self {
+            Layer::Background(_) | Layer::Sky(_) | Layer::Slot(_) => None,
+            Layer::Fill(l) => l.source.as_deref(),
+            Layer::Line(l) => l.source.as_deref(),
+            Layer::Symbol(l) => l.source.as_deref(),
+            Layer::Raster(l) => l.source.as_deref(),
+            Layer::Circle(l) => l.source.as_deref(),
+            Layer::FillExtrusion(l) => l.source.as_deref(),
+            Layer::Heatmap(l) => l.source.as_deref(),
+            Layer::Hillshade(l) => l.source.as_deref(),
+            Layer::Clip(l) => l.source.as_deref(),
+        }
+    }
+
+    /// The Maplibre layer type name as it appears in the style spec (e.g. `"fill"`, `"line"`).
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Layer::Background(_) => "background",
+            Layer::Fill(_) => "fill",
+            Layer::Line(_) => "line",
+            Layer::Symbol(_) => "symbol",
+            Layer::Raster(_) => "raster",
+            Layer::Circle(_) => "circle",
+            Layer::FillExtrusion(_) => "fill-extrusion",
+            Layer::Heatmap(_) => "heatmap",
+            Layer::Hillshade(_) => "hillshade",
+            Layer::Sky(_) => "sky",
+            Layer::Slot(_) => "slot",
+            Layer::Clip(_) => "clip",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use common::{DEFAULT_MAXZOOM, DEFAULT_MINZOOM};
+    use galileo::Color;
 
     use super::*;
+    use crate::style::color::MlColor;
+    use crate::style::value::MlStyleValue;
 
     #[test]
     fn parse_background_layer() {
@@ -90,8 +146,8 @@ mod tests {
         };
         assert_eq!(bg.id, "Background");
         assert_eq!(bg.layout.visibility, Visibility::Visible);
-        assert_eq!(bg.minzoom, DEFAULT_MINZOOM);
-        assert_eq!(bg.maxzoom, DEFAULT_MAXZOOM);
+        assert_eq!(bg.minzoom, None);
+        assert_eq!(bg.maxzoom, None);
     }
 
     #[test]
@@ -113,7 +169,7 @@ mod tests {
         assert_eq!(f.id, "Meadow");
         assert_eq!(f.source.as_deref(), Some("maptiler_planet"));
         assert_eq!(f.source_layer.as_deref(), Some("globallandcover"));
-        assert_eq!(f.maxzoom, 8.0);
+        assert_eq!(f.maxzoom, Some(8.0));
         assert!(f.filter.is_some());
     }
 
@@ -161,7 +217,7 @@ mod tests {
         };
         assert_eq!(s.id, "Labels");
         assert!(s.layout.text_field.is_some());
-        assert!(s.layout.text_font.is_some());
+        assert_eq!(&s.layout.text_font, &["Open Sans Regular".to_string()]);
     }
 
     #[test]
@@ -302,23 +358,23 @@ mod tests {
     }
 
     #[test]
-    fn invalid_minzoom_falls_back_to_default() {
+    fn invalid_minzoom_falls_back_to_none() {
         let json = r#"{"id": "x", "type": "fill", "source": "s", "minzoom": "bad"}"#;
         let layer: Layer = serde_json::from_str(json).unwrap();
         let Layer::Fill(f) = layer else {
             panic!("expected Fill")
         };
-        assert_eq!(f.minzoom, DEFAULT_MINZOOM);
+        assert_eq!(f.minzoom, None);
     }
 
     #[test]
-    fn invalid_maxzoom_falls_back_to_default() {
+    fn invalid_maxzoom_falls_back_to_none() {
         let json = r#"{"id": "x", "type": "line", "source": "s", "maxzoom": "bad"}"#;
         let layer: Layer = serde_json::from_str(json).unwrap();
         let Layer::Line(l) = layer else {
             panic!("expected Line")
         };
-        assert_eq!(l.maxzoom, DEFAULT_MAXZOOM);
+        assert_eq!(l.maxzoom, None);
     }
 
     #[test]
@@ -344,6 +400,9 @@ mod tests {
             panic!("expected Background")
         };
         assert_eq!(bg.layout.visibility, Visibility::Visible);
-        assert!(bg.paint.background_color.is_none());
+        assert_eq!(
+            bg.paint.background_color,
+            MlStyleValue::Literal(MlColor(Color::TRANSPARENT))
+        );
     }
 }

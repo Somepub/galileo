@@ -1,12 +1,12 @@
 //! Galileo map widget for EGUI framework. See [`EguiMap`].
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::load::SizedTexture;
 use egui::{Event, Image, ImageSource, Sense, TextureId, Ui, Vec2};
-use egui_wgpu::wgpu::{FilterMode, TextureView};
 use egui_wgpu::RenderState;
+use egui_wgpu::wgpu::{FilterMode, TextureView};
 use galileo::control::{
     EventProcessor, MapController, MouseButton, RawUserEvent, TouchEvent, UserEventHandler,
 };
@@ -16,7 +16,7 @@ use galileo::layer::attribution::Attribution;
 use galileo::render::WgpuRenderer;
 use galileo::{Map, Messenger};
 
-use crate::init::EguiMapOptions;
+use crate::EguiMapOptions;
 
 /// Galileo map widget for EGUI framework.
 ///
@@ -36,8 +36,8 @@ use crate::init::EguiMapOptions;
 /// }
 ///
 /// impl eframe::App for MapApp {
-///     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-///         egui::CentralPanel::default().show(ctx, |ui| {
+///     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+///         egui::CentralPanel::default().show_inside(ui, |ui| {
 ///             EguiMap::new(&mut self.map)
 ///                 .with_position(&mut self.position)
 ///                 .with_resolution(&mut self.resolution)
@@ -128,10 +128,10 @@ impl<'a> EguiMap<'a> {
             **resolution = updated_view.resolution();
         }
 
-        if let Some(position) = &mut self.position {
-            if let Some(view_position) = updated_view.position() {
-                **position = view_position;
-            }
+        if let Some(position) = &mut self.position
+            && let Some(view_position) = updated_view.position()
+        {
+            **position = view_position;
         }
     }
 }
@@ -174,7 +174,7 @@ impl<'a> EguiMapState {
 
         map.set_messenger(Some(messenger.clone()));
         for layer in map.layers_mut().iter_mut() {
-            layer.set_messenger(Box::new(messenger.clone()));
+            layer.set_messenger(Arc::new(messenger.clone()));
         }
 
         // Set a default size so that render target can be created.
@@ -446,7 +446,7 @@ impl<'a> EguiMapState {
     }
 
     /// Returns event messenger that is used by the map.
-    pub fn messenger(&self) -> impl Messenger {
+    pub fn messenger(&self) -> impl Messenger + use<> {
         self.messenger.clone()
     }
 
