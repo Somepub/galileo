@@ -14,24 +14,25 @@ use nalgebra::{Point4, Rotation3, Vector3};
 use parking_lot::Mutex;
 use wgpu::util::DeviceExt;
 use wgpu::{
-    Adapter, BindGroup, Buffer, BufferAddress, BufferDescriptor, BufferUsages, Device, Extent3d,
-    Origin3d, Queue, RenderPassDepthStencilAttachment, StoreOp, Surface, SurfaceConfiguration,
-    SurfaceError, SurfaceTexture, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo,
-    Texture, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-    TextureView, TextureViewDescriptor, WasmNotSendSync, COPY_BYTES_PER_ROW_ALIGNMENT,
+    Adapter, BindGroup, Buffer, BufferAddress, BufferDescriptor, BufferUsages,
+    COPY_BYTES_PER_ROW_ALIGNMENT, CurrentSurfaceTexture, Device, Extent3d, Origin3d, Queue,
+    RenderPassDepthStencilAttachment, StoreOp, Surface, SurfaceConfiguration, SurfaceStatus,
+    SurfaceTexture, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture,
+    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
+    TextureViewDescriptor, WasmNotSendSync,
 };
 
 use super::render_bundle::screen_set::{RenderSetState, ScreenSetData};
 use super::{BundleToDraw, Canvas, PackedBundle, RenderOptions};
+use crate::Color;
 use crate::decoded_image::DecodedImage;
 use crate::error::GalileoError;
 use crate::map::Map;
-use crate::render::render_bundle::world_set::{PointInstance, PolyVertex, WorldRenderSet};
 use crate::render::render_bundle::RenderBundle;
-use crate::render::wgpu::pipelines::image::WgpuImage;
+use crate::render::render_bundle::world_set::{PointInstance, PolyVertex, WorldRenderSet};
 use crate::render::wgpu::pipelines::Pipelines;
+use crate::render::wgpu::pipelines::image::WgpuImage;
 use crate::view::MapView;
-use crate::Color;
 
 mod effects;
 mod pipelines;
@@ -40,7 +41,7 @@ pub use effects::horizon::HorizonOptions;
 
 const DEFAULT_BACKGROUND: Color = Color::WHITE;
 const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth24PlusStencil8;
-const TARGET_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+const TARGET_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 type TexturesMap = HashMap<u64, (Weak<DecodedImage>, Arc<BindGroup>)>;
 
@@ -93,10 +94,19 @@ impl RenderTargetTexture<'_> {
 }
 
 impl RenderTarget {
-    fn texture(&self) -> Result<RenderTargetTexture<'_>, SurfaceError> {
+    fn texture(&self) -> Result<RenderTargetTexture<'_>, SurfaceStatus> {
         match &self {
             RenderTarget::Surface { surface, .. } => {
-                Ok(RenderTargetTexture::Surface(surface.get_current_texture()?))
+                let texture = match surface.get_current_texture() {
+                    CurrentSurfaceTexture::Success(texture) => texture,
+                    CurrentSurfaceTexture::Suboptimal(texture) => texture,
+                    CurrentSurfaceTexture::Lost => return Err(SurfaceStatus::Lost),
+                    CurrentSurfaceTexture::Occluded => return Err(SurfaceStatus::Occluded),
+                    CurrentSurfaceTexture::Outdated => return Err(SurfaceStatus::Outdated),
+                    CurrentSurfaceTexture::Timeout => return Err(SurfaceStatus::Timeout),
+                    CurrentSurfaceTexture::Validation => return Err(SurfaceStatus::Validation),
+                };
+                Ok(RenderTargetTexture::Surface(texture))
             }
             RenderTarget::Texture(texture, _) => Ok(RenderTargetTexture::Texture(texture)),
         }
@@ -299,16 +309,10 @@ impl WgpuRenderer {
         size: Size<u32>,
     ) -> SurfaceConfiguration {
         let surface_caps = surface.get_capabilities(adapter);
-        let surface_format = surface_caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(surface_caps.formats[0]);
 
         SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
-            format: surface_format,
+            format: TARGET_TEXTURE_FORMAT,
             width: size.width(),
             height: size.height(),
             present_mode: surface_caps.present_modes[0],
@@ -375,9 +379,12 @@ impl WgpuRenderer {
             }
         }
 
-        wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
-            ..Default::default()
+            flags: Default::default(),
+            memory_budget_thresholds: Default::default(),
+            backend_options: Default::default(),
+            display: None,
         })
     }
 
@@ -539,9 +546,9 @@ impl WgpuRenderer {
     }
 
     /// Returns the image of the last render operation.
-    pub async fn get_image(&self) -> Result<Vec<u8>, SurfaceError> {
+    pub async fn get_image(&self) -> Result<Vec<u8>, SurfaceStatus> {
         let Some(renderer_targets) = &self.renderer_targets else {
-            return Err(SurfaceError::Lost);
+            return Err(SurfaceStatus::Lost);
         };
 
         let render_target_size = renderer_targets.render_target.size();
@@ -611,12 +618,12 @@ impl WgpuRenderer {
                 Ok(()) => {}
                 Err(err) => {
                     log::error!("Writing to image buffer failed: {err:?}.");
-                    return Err(SurfaceError::Lost);
+                    return Err(SurfaceStatus::Lost);
                 }
             },
             None => {
                 log::error!("Channel was closed");
-                return Err(SurfaceError::Lost);
+                return Err(SurfaceStatus::Lost);
             }
         }
 
@@ -671,6 +678,7 @@ impl WgpuRenderer {
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
             }
 
@@ -683,7 +691,7 @@ impl WgpuRenderer {
     }
 
     /// Renders the map.
-    pub fn render(&self, map: &Map) -> Result<(), SurfaceError> {
+    pub fn render(&self, map: &Map) -> Result<(), SurfaceStatus> {
         let Some(renderer_targets) = &self.renderer_targets else {
             return Ok(());
         };
@@ -787,6 +795,7 @@ impl WgpuRenderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
 
             renderer_targets.pipelines.set_bindings(&mut render_pass);
@@ -947,6 +956,7 @@ impl Canvas for WgpuCanvas<'_> {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
 
             let display_instances: Vec<_> = bundles
@@ -1148,6 +1158,7 @@ impl Canvas for WgpuCanvas<'_> {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
 
             let instances: Vec<DisplayInstance> = filtered_sets

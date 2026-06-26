@@ -3,12 +3,13 @@
 use std::any::Any;
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::sync::Arc;
 
 use galileo_types::cartesian::{
     CartesianPoint2d, NewCartesianPoint2d, NewCartesianPoint3d, Point2, Point3, Rect,
 };
-use galileo_types::geo::impls::projection::{AddDimensionProjection, IdentityProjection};
 use galileo_types::geo::impls::GeoPoint2d;
+use galileo_types::geo::impls::projection::{AddDimensionProjection, IdentityProjection};
 use galileo_types::geo::{ChainProjection, Crs, InvertedProjection, NewGeoPoint, Projection};
 use galileo_types::geometry::{CartesianGeometry2d, Geometry};
 use galileo_types::geometry_type::{CartesianSpace2d, CartesianSpace3d, GeoSpace2d};
@@ -16,8 +17,8 @@ use maybe_sync::{MaybeSend, MaybeSync};
 use num_traits::AsPrimitive;
 use parking_lot::{Mutex, RwLock};
 
-use crate::layer::attribution::Attribution;
 use crate::layer::Layer;
+use crate::layer::attribution::Attribution;
 use crate::messenger::Messenger;
 use crate::render::{Canvas, RenderOptions};
 use crate::view::MapView;
@@ -55,7 +56,7 @@ where
     symbol: S,
     crs: Crs,
     lods: Vec<Lod>,
-    messenger: RwLock<Option<Box<dyn Messenger>>>,
+    messenger: RwLock<Option<Arc<dyn Messenger>>>,
     options: FeatureLayerOptions,
 
     space: PhantomData<Space>,
@@ -380,7 +381,7 @@ where
         // do nothing
     }
 
-    fn set_messenger(&mut self, messenger: Box<dyn Messenger>) {
+    fn set_messenger(&mut self, messenger: Arc<dyn Messenger>) {
         *self.messenger.write() = Some(messenger);
     }
 
@@ -443,7 +444,7 @@ where
         // do nothing
     }
 
-    fn set_messenger(&mut self, messenger: Box<dyn Messenger>) {
+    fn set_messenger(&mut self, messenger: Arc<dyn Messenger>) {
         *self.messenger.write() = Some(messenger);
     }
 
@@ -495,7 +496,7 @@ where
         // do nothing
     }
 
-    fn set_messenger(&mut self, messenger: Box<dyn Messenger>) {
+    fn set_messenger(&mut self, messenger: Arc<dyn Messenger>) {
         *self.messenger.write() = Some(messenger);
     }
 

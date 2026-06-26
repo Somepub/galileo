@@ -4,7 +4,7 @@ use wgpu::util::DeviceExt;
 use wgpu::{BindGroupLayout, Device, Queue, RenderPass, RenderPipeline, TextureFormat};
 
 use crate::render::wgpu::pipelines::default_targets;
-use crate::render::wgpu::{pipelines, WgpuVertexBuffers};
+use crate::render::wgpu::{WgpuVertexBuffers, pipelines};
 use crate::{Color, MapView};
 
 /// Configuration for the horizon effect.
@@ -113,8 +113,8 @@ impl HorizonPipeline {
         let targets = default_targets(format);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[map_view_layout, &horizon_bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(map_view_layout), Some(&horizon_bind_group_layout)],
+            immediate_size: 0,
         });
         let desc =
             pipelines::default_pipeline_descriptor(&layout, &shader, &targets, &buffers, false);

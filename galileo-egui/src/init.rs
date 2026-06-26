@@ -2,19 +2,19 @@
 //! [`InitBuilder`].
 
 use eframe::AppCreator;
+use galileo::Map;
 use galileo::control::UserEventHandler;
 use galileo::render::HorizonOptions;
-use galileo::Map;
 
-use crate::EguiMapState;
+use crate::{EguiMapOptions, EguiMapState};
 
 struct MapApp {
     pub map: EguiMapState,
 }
 
 impl eframe::App for MapApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             self.map.render(ui);
         });
     }
@@ -68,19 +68,6 @@ pub struct InitBuilder {
     canvas_id: Option<String>,
 }
 
-/// Options of the map
-pub struct EguiMapOptions {
-    pub(crate) horizon_options: Option<HorizonOptions>,
-}
-
-impl Default for EguiMapOptions {
-    fn default() -> Self {
-        Self {
-            horizon_options: Some(HorizonOptions::default()),
-        }
-    }
-}
-
 impl InitBuilder {
     /// Creates a new instance of the builder with the given Galileo map.
     pub fn new(map: Map) -> Self {
@@ -132,7 +119,7 @@ impl InitBuilder {
     pub fn with_app_builder(
         mut self,
         app_builder: impl FnOnce(EguiMapState, &eframe::CreationContext<'_>) -> Box<dyn eframe::App>
-            + 'static,
+        + 'static,
     ) -> Self {
         self.app_builder = Some(Box::new(app_builder));
         self
