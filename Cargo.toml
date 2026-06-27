@@ -5,7 +5,6 @@ members = [
     "galileo-mvt",
     "galileo-types",
     "galileo-egui",
-    "web-example",
 ]
 resolver = "2"
 

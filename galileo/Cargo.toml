@@ -128,9 +128,5 @@ web-sys = { workspace = true, features = [
 reqwest = { workspace = true }
 winit = { workspace = true, features = ["android-native-activity"] }
 
-[[example]]
-name = "render_to_file"
-required-features = ["geojson"]
-
 [lints]
 workspace = true
