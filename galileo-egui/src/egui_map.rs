@@ -14,7 +14,7 @@ use galileo::galileo_types::cartesian::{Point2, Size};
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::layer::attribution::Attribution;
 use galileo::render::WgpuRenderer;
-use galileo::{Map, Messenger};
+use galileo::{Map, MapReadGuard, MapWriteGuard, Messenger, SharedMap};
 
 use crate::EguiMapOptions;
 
@@ -93,9 +93,13 @@ impl<'a> EguiMap<'a> {
     /// If not specified, the center position will be controlled by the widget itself through user
     /// controls.
     pub fn with_position(&'a mut self, position: &'a mut GeoPoint2d) -> &'a mut Self {
-        let curr_view = self.state.map.view();
-        if curr_view.position() != Some(*position) {
-            self.state.map.set_view(curr_view.with_position(position));
+        {
+            let mut map = self.state.map.write();
+            let curr_view = map.view().clone();
+
+            if curr_view.position() != Some(*position) {
+                map.set_view(curr_view.with_position(position));
+            }
         }
 
         self.position = Some(position);
@@ -106,11 +110,13 @@ impl<'a> EguiMap<'a> {
     ///
     /// If not set, resolution will be controller by the user input.
     pub fn with_resolution(&'a mut self, resolution: &'a mut f64) -> &'a mut Self {
-        let curr_view = self.state.map.view();
-        if curr_view.resolution() != *resolution {
-            self.state
-                .map
-                .set_view(curr_view.with_resolution(*resolution));
+        {
+            let mut map = self.state.map.write();
+            let curr_view = map.view().clone();
+
+            if curr_view.resolution() != *resolution {
+                map.set_view(curr_view.with_resolution(*resolution));
+            }
         }
 
         self.resolution = Some(resolution);
@@ -123,7 +129,11 @@ impl<'a> EguiMap<'a> {
     pub fn show_ui(&mut self, ui: &mut Ui) {
         self.state.render(ui);
 
-        let updated_view = self.state.map.view();
+        let updated_view = {
+            let map = self.state.map.read();
+            map.view().clone()
+        };
+
         if let Some(resolution) = &mut self.resolution {
             **resolution = updated_view.resolution();
         }
@@ -138,7 +148,7 @@ impl<'a> EguiMap<'a> {
 
 /// State of the map widget.
 pub struct EguiMapState {
-    map: Map,
+    map: SharedMap,
     egui_render_state: RenderState,
     renderer: WgpuRenderer,
     requires_redraw: Arc<AtomicBool>,
@@ -152,7 +162,7 @@ pub struct EguiMapState {
     pending_size_streak: u8,
 }
 
-impl<'a> EguiMapState {
+impl EguiMapState {
     /// Creates a new instance of the state.
     ///
     /// Only one instance of the state should be created for the same map, as it controls internal
@@ -160,7 +170,23 @@ impl<'a> EguiMapState {
     ///
     /// You can add interactivity to the map by specifying event `handlers` the map will react to.
     pub fn new(
-        mut map: Map,
+        map: Map,
+        ctx: egui::Context,
+        render_state: RenderState,
+        handlers: impl IntoIterator<Item = Box<dyn UserEventHandler>>,
+        options: EguiMapOptions,
+    ) -> Self {
+        Self::new_shared(map.into_shared(), ctx, render_state, handlers, options)
+    }
+
+    /// Creates a new instance of the state from an already shared map.
+    ///
+    /// Only one instance of the state should render the same map at a time, because this state owns
+    /// the UI renderer, texture, event processor, and messenger wiring for egui.
+    ///
+    /// This is useful when the map is also owned by a runtime/background loop.
+    pub fn new_shared(
+        map: SharedMap,
         ctx: egui::Context,
         render_state: RenderState,
         handlers: impl IntoIterator<Item = Box<dyn UserEventHandler>>,
@@ -172,16 +198,28 @@ impl<'a> EguiMapState {
             requires_redraw: requires_redraw.clone(),
         };
 
-        map.set_messenger(Some(messenger.clone()));
-        for layer in map.layers_mut().iter_mut() {
-            layer.set_messenger(Arc::new(messenger.clone()));
+        {
+            let mut map = map.write();
+
+            map.set_messenger(Some(messenger.clone()));
+            for layer in map.layers_mut().iter_mut() {
+                layer.set_messenger(Arc::new(messenger.clone()));
+            }
+
+            // Set a default size so that render target can be created.
+            // This size will be replaced by the UI on the first frame.
+            let size = Size::new(1, 1);
+            map.set_size(size.cast());
+
+            let view = map
+                .view()
+                .clone()
+                .with_dpi_scale_factor(ctx.pixels_per_point());
+
+            map.set_view(view);
         }
 
-        // Set a default size so that render target can be created.
-        // This size will be replaced by the UI on the first frame.
         let size = Size::new(1, 1);
-        map.set_size(size.cast());
-        map.set_view(map.view().with_dpi_scale_factor(ctx.pixels_per_point()));
 
         let mut renderer = WgpuRenderer::new_with_device_and_texture(
             render_state.device.clone(),
@@ -228,11 +266,13 @@ impl<'a> EguiMapState {
 
     /// Lets the map know that it should be rendered on the next render cycle.
     pub fn request_redraw(&self) {
-        self.map.redraw();
+        self.map.read().redraw();
     }
 
     /// Renders the map into UI.
     pub fn render(&mut self, ui: &mut egui::Ui) {
+        let map_handle = self.map.clone();
+
         let logical_size = ui.available_size().floor();
         let pixels_per_point = ui.ctx().pixels_per_point();
 
@@ -288,21 +328,10 @@ impl<'a> EguiMapState {
         } else {
             let renderer_size_f = self.renderer.size().cast::<f32>();
             let physical_size = logical_size * pixels_per_point;
+
             physical_size[0] != renderer_size_f.width()
                 || physical_size[1] != renderer_size_f.height()
         };
-
-        let attributions = self.collect_attributions();
-        if attributions.is_some() {
-            egui::Window::new("Attributions")
-                .collapsible(false)
-                .title_bar(false)
-                .anchor(egui::Align2::RIGHT_BOTTOM, [-10., -10.])
-                .auto_sized() // Position bottom-right
-                .show(ui.ctx(), |ui| {
-                    self.show_attributions(ui); // Render the attributions inside this window
-                });
-        }
 
         // Fix desktop (win) beep problem with keyboard focus
         if self.event_processor.is_dragging() || response.hovered() {
@@ -364,30 +393,56 @@ impl<'a> EguiMapState {
                     .collect::<Vec<_>>()
             });
 
-            self.process_events(&events, [-rect.left(), -rect.top()]);
+            if !events.is_empty() {
+                let mut map = map_handle.write();
+                self.process_events(&mut map, &events, [-rect.left(), -rect.top()]);
+            }
         }
 
-        self.map.animate();
+        {
+            let mut map = map_handle.write();
 
-        if needs_resize {
-            self.map_ready = true;
+            map.animate();
 
-            // This is the expensive call that:
-            // - calls self.renderer.resize(...)
-            // - creates a new TextureView
-            // - calls register_native_texture(...)
-            self.resize_map(logical_for_resize, pixels_per_point);
+            if needs_resize {
+                self.map_ready = true;
 
-            self.map
-                .set_view(self.map.view().with_dpi_scale_factor(pixels_per_point));
+                // This is the expensive call that:
+                // - calls self.renderer.resize(...)
+                // - creates a new TextureView
+                // - calls register_native_texture(...)
+                self.resize_map(&mut map, logical_for_resize, pixels_per_point);
+
+                let view = map.view().clone().with_dpi_scale_factor(pixels_per_point);
+
+                map.set_view(view);
+            }
+        }
+
+        let attributions = {
+            let map = map_handle.read();
+            self.collect_attributions(&map)
+        };
+
+        if let Some(attributions) = attributions {
+            egui::Window::new("Attributions")
+                .collapsible(false)
+                .title_bar(false)
+                .anchor(egui::Align2::RIGHT_BOTTOM, [-10., -10.])
+                .auto_sized() // Position bottom-right
+                .show(ui.ctx(), |ui| {
+                    self.show_attributions(ui, &attributions); // Render the attributions inside this window
+                });
         }
 
         if self.map_ready {
-            self.map.load_layers();
+            let map = map_handle.read();
+            map.load_layers();
         }
 
         if self.requires_redraw.swap(false, Ordering::Relaxed) {
-            self.draw();
+            let map = map_handle.read();
+            self.draw(&map);
         }
 
         let renderer_size = self.renderer.size().cast::<f32>();
@@ -399,20 +454,21 @@ impl<'a> EguiMapState {
         .paint_at(ui, rect);
     }
 
-    fn collect_attributions(&mut self) -> Option<Vec<Attribution>> {
-        let all_layer: Vec<Attribution> = self
-            .map
+    fn collect_attributions(&self, map: &Map) -> Option<Vec<Attribution>> {
+        let all_layer: Vec<Attribution> = map
             .layers()
             .iter()
             .filter_map(|layer| layer.attribution())
             .collect();
+
         if all_layer.is_empty() {
             None
         } else {
             Some(all_layer)
         }
     }
-    fn add_attribution_entry(&mut self, ui: &mut egui::Ui, attribution: &Attribution) {
+
+    fn add_attribution_entry(&self, ui: &mut egui::Ui, attribution: &Attribution) {
         if let Some(url) = attribution.get_url() {
             ui.hyperlink_to(attribution.get_text(), url);
         } else {
@@ -420,13 +476,9 @@ impl<'a> EguiMapState {
         }
     }
 
-    fn show_attributions(&mut self, ui: &mut egui::Ui) {
-        let attributions = self
-            .collect_attributions()
-            .expect("Failed to collect attributions");
-
+    fn show_attributions(&self, ui: &mut egui::Ui, attributions: &[Attribution]) {
         let mut is_first = true;
-        for attribution in &attributions {
+        for attribution in attributions {
             self.add_attribution_entry(ui, attribution);
             if !is_first {
                 ui.label(" | ");
@@ -435,14 +487,24 @@ impl<'a> EguiMapState {
         }
     }
 
+    /// Returns the shared map instance.
+    pub fn shared_map(&self) -> SharedMap {
+        self.map.clone()
+    }
+
     /// Returns a reference to the Galileo map instance.
-    pub fn map(&'a self) -> &'a Map {
-        &self.map
+    pub fn map(&self) -> MapReadGuard<'_> {
+        self.map.read()
     }
 
     /// Returns a mutable reference to the Galileo map instance.
-    pub fn map_mut(&'a mut self) -> &'a mut Map {
-        &mut self.map
+    pub fn map_mut(&self) -> MapWriteGuard<'_> {
+        self.map.write()
+    }
+
+    /// Tries to return a mutable reference to the Galileo map instance.
+    pub fn try_map_mut(&self) -> Option<MapWriteGuard<'_>> {
+        self.map.try_write()
     }
 
     /// Returns event messenger that is used by the map.
@@ -460,14 +522,14 @@ impl<'a> EguiMapState {
         &mut self.renderer
     }
 
-    fn resize_map(&mut self, logical_size: Vec2, pixels_per_point: f32) {
+    fn resize_map(&mut self, map: &mut Map, logical_size: Vec2, pixels_per_point: f32) {
         log::trace!(
             "Resizing map to logical size: {logical_size:?}, pixels_per_point: {pixels_per_point}"
         );
 
         // Set the logical size for the map
         let logical_size_f64 = Size::new(logical_size.x as f64, logical_size.y as f64);
-        self.map.set_size(logical_size_f64);
+        map.set_size(logical_size_f64);
 
         // Resize the renderer to physical size (accounting for pixel density)
         // Not sure if this correct approach for Android
@@ -482,6 +544,7 @@ impl<'a> EguiMapState {
                 (logical_size.y * pixels_per_point) as u32,
             )
         };
+
         if cfg!(target_os = "android") {
             log::trace!(
                 "resize_map: logical={:?} ppp={} => physical={}x{} renderer_now={:?}",
@@ -519,20 +582,20 @@ impl<'a> EguiMapState {
         self.texture_id = texture_id;
         self.texture_view = texture;
 
-        self.map.redraw();
+        map.redraw();
     }
 
-    fn draw(&mut self) {
+    fn draw(&mut self, map: &Map) {
         log::trace!("Redrawing the map");
-        self.map.load_layers();
+        map.load_layers();
         self.renderer
-            .render_to_texture_view(&self.map, &self.texture_view);
+            .render_to_texture_view(map, &self.texture_view);
     }
 
-    fn process_events(&mut self, events: &[Event], offset: [f32; 2]) {
+    fn process_events(&mut self, map: &mut Map, events: &[Event], offset: [f32; 2]) {
         for event in events {
             if let Some(raw_event) = Self::convert_event(event, offset) {
-                self.event_processor.handle(raw_event, &mut self.map);
+                self.event_processor.handle(raw_event, map);
             }
         }
     }
@@ -602,6 +665,7 @@ impl<'a> EguiMapState {
                     touch_id: id.0,
                     position: Point2::new(pos.x as f64, pos.y as f64),
                 };
+
                 match phase {
                     egui::TouchPhase::Start => Some(RawUserEvent::TouchStart(event)),
                     egui::TouchPhase::Move => Some(RawUserEvent::TouchMove(event)),

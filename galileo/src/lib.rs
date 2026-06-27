@@ -104,7 +104,7 @@ pub use color::Color;
 // Reexport galileo_types
 pub use galileo_types;
 pub use layer::feature_layer::symbol;
-pub use map::{LayerCollection, Map, MapBuilder};
+pub use map::{LayerCollection, Map, MapBuilder, MapReadGuard, MapWriteGuard, SharedMap};
 pub use messenger::{DummyMessenger, Messenger};
 pub use tile_schema::TileSchema;
 pub use view::MapView;
