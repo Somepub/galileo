@@ -160,9 +160,24 @@ impl Layer for RasterTileLayer {
     fn prepare(&self, view: &MapView) {
         if let Some(iter) = self.tile_schema.iter_tiles(view) {
             for index in iter {
+                /*
+                    Load parent first, then exact tile.
+                    Parent tile gives us a fallback while exact tile is still loading.
+                */
+                if let Some(parent) = parent_tile_index(index) {
+                    let tile_provider = self.tile_loader.clone();
+                    let container = self.tile_container.clone();
+                    let messenger = self.messenger.clone();
+
+                    crate::async_runtime::spawn(async move {
+                        Self::load_tile(parent, tile_provider, container, messenger).await;
+                    });
+                }
+
                 let tile_provider = self.tile_loader.clone();
                 let container = self.tile_container.clone();
                 let messenger = self.messenger.clone();
+
                 crate::async_runtime::spawn(async move {
                     Self::load_tile(index, tile_provider, container, messenger).await;
                 });
@@ -189,4 +204,17 @@ impl Layer for RasterTileLayer {
     fn attribution(&self) -> Option<Attribution> {
         self.attribution.clone()
     }
+}
+
+fn parent_tile_index(index: WrappingTileIndex) -> Option<WrappingTileIndex> {
+    if index.z == 0 {
+        return None;
+    }
+
+    Some(WrappingTileIndex {
+        z: index.z - 1,
+        x: index.x.div_euclid(2),
+        y: index.y.div_euclid(2),
+        virtual_x: index.virtual_x.div_euclid(2),
+    })
 }

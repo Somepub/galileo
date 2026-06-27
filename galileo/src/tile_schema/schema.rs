@@ -202,8 +202,8 @@ impl TileSchema {
         // Android very blurry and still is
         // A quick hack to make it less blurry
         // Find out wtf is wrong and fix this
-        #[cfg(target_os = "android")]
-        let index = (index + 1).min(self.lods.len() - 1);
+        //#[cfg(target_os = "android")]
+        //let index = (index + 1).min(self.lods.len() - 1);
 
         let lod = Lod {
             resolution: self.lods[index],
