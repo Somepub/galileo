@@ -158,8 +158,10 @@ impl TileSchema {
 
     /// Iterate over tile indices that should be displayed for the given map view.
     pub fn iter_tiles(&self, view: &MapView) -> Option<impl Iterator<Item = WrappingTileIndex>> {
-        let resolution = view.resolution();
+        let dpi = view.dpi_scale_factor().max(1.0) as f64;
+        let resolution = view.resolution() / dpi;
         let bounding_box = view.get_bbox()?;
+
         self.iter_tiles_over_bbox(resolution, bounding_box)
     }
 
