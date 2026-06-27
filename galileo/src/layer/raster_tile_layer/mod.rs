@@ -246,16 +246,6 @@ impl Layer for RasterTileLayer {
 
         let exact_z = exact_indices[0].z;
 
-        for fallback_index in self.fallback_tile_indices(view, exact_z) {
-            let tile_provider = self.tile_loader.clone();
-            let container = self.tile_container.clone();
-            let messenger = self.messenger.clone();
-
-            crate::async_runtime::spawn(async move {
-                Self::load_tile(fallback_index, tile_provider, container, messenger).await;
-            });
-        }
-
         for index in exact_indices {
             let tile_provider = self.tile_loader.clone();
             let container = self.tile_container.clone();
@@ -263,6 +253,16 @@ impl Layer for RasterTileLayer {
 
             crate::async_runtime::spawn(async move {
                 Self::load_tile(index, tile_provider, container, messenger).await;
+            });
+        }
+
+        for fallback_index in self.fallback_tile_indices(view, exact_z) {
+            let tile_provider = self.tile_loader.clone();
+            let container = self.tile_container.clone();
+            let messenger = self.messenger.clone();
+
+            crate::async_runtime::spawn(async move {
+                Self::load_tile(fallback_index, tile_provider, container, messenger).await;
             });
         }
     }

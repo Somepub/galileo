@@ -4,6 +4,7 @@ use bytes::Bytes;
 use maybe_sync::{MaybeSend, MaybeSync};
 use parking_lot::Mutex;
 use quick_cache::sync::Cache;
+use web_time::{Duration, Instant};
 
 use crate::TileSchema;
 use crate::decoded_image::DecodedImage;
@@ -16,6 +17,8 @@ use crate::render::{Canvas, ImagePaint, PackedBundle};
 use crate::tile_schema::{TileIndex, WrappingTileIndex};
 
 const IMAGE_CACHE_SIZE: usize = 5000;
+const TILE_LOADING_RETRY_AFTER: Duration = Duration::from_secs(8);
+const TILE_ERROR_RETRY_AFTER: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "android")]
 const MAX_TILE_PACKS_PER_FRAME: usize = 3;
@@ -127,10 +130,10 @@ impl RasterTileLoader for RestTileLoader {
 
 #[derive(Clone)]
 enum TileState {
-    Loading,
+    Loading(Instant),
     Loaded,
     Rendered(Arc<dyn PackedBundle>),
-    Error,
+    Error(Instant),
 }
 
 #[derive(Debug)]
@@ -152,14 +155,29 @@ impl RasterTileProvider {
 
 impl RasterTileProvider {
     pub(crate) fn set_loading(&self, index: WrappingTileIndex) -> bool {
+        let now = Instant::now();
         let tiles = self.tile_cache.lock();
 
         match tiles.get(&index) {
-            Some(TileState::Loading) | Some(TileState::Loaded) | Some(TileState::Rendered(_)) => {
-                true
+            Some(TileState::Loading(started_at)) => {
+                if now.duration_since(started_at) < TILE_LOADING_RETRY_AFTER {
+                    true
+                } else {
+                    tiles.insert(index, TileState::Loading(now));
+                    false
+                }
             }
-            Some(TileState::Error) | None => {
-                tiles.insert(index, TileState::Loading);
+            Some(TileState::Loaded) | Some(TileState::Rendered(_)) => true,
+            Some(TileState::Error(failed_at)) => {
+                if now.duration_since(failed_at) < TILE_ERROR_RETRY_AFTER {
+                    true
+                } else {
+                    tiles.insert(index, TileState::Loading(now));
+                    false
+                }
+            }
+            None => {
+                tiles.insert(index, TileState::Loading(now));
                 false
             }
         }
@@ -173,7 +191,9 @@ impl RasterTileProvider {
     }
 
     pub(crate) fn set_error(&self, index: WrappingTileIndex) {
-        self.tile_cache.lock().insert(index, TileState::Error);
+        self.tile_cache
+            .lock()
+            .insert(index, TileState::Error(Instant::now()));
     }
 
     pub(crate) fn pack_tiles(&self, indices: &[WrappingTileIndex], canvas: &dyn Canvas) -> bool {
