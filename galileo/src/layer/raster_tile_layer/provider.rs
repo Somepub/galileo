@@ -3,7 +3,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use maybe_sync::{MaybeSend, MaybeSync};
 use parking_lot::Mutex;
-use quick_cache::GuardResult;
 use quick_cache::sync::Cache;
 
 use crate::TileSchema;
@@ -17,6 +16,12 @@ use crate::render::{Canvas, ImagePaint, PackedBundle};
 use crate::tile_schema::{TileIndex, WrappingTileIndex};
 
 const IMAGE_CACHE_SIZE: usize = 5000;
+
+#[cfg(target_os = "android")]
+const MAX_TILE_PACKS_PER_FRAME: usize = 3;
+
+#[cfg(not(target_os = "android"))]
+const MAX_TILE_PACKS_PER_FRAME: usize = 8;
 
 /// Provider of tlies for a [`RusterTileLayer`](super::RasterTileLayer).
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -147,12 +152,15 @@ impl RasterTileProvider {
 
 impl RasterTileProvider {
     pub(crate) fn set_loading(&self, index: WrappingTileIndex) -> bool {
-        match self.tile_cache.lock().get_value_or_guard(&index, None) {
-            GuardResult::Value(_) => true,
-            GuardResult::Guard(guard) => guard.insert(TileState::Loading).is_err(),
-            GuardResult::Timeout => {
-                log::error!("Raster tile provider is deadlocked");
+        let tiles = self.tile_cache.lock();
+
+        match tiles.get(&index) {
+            Some(TileState::Loading) | Some(TileState::Loaded) | Some(TileState::Rendered(_)) => {
                 true
+            }
+            Some(TileState::Error) | None => {
+                tiles.insert(index, TileState::Loading);
+                false
             }
         }
     }
@@ -168,16 +176,37 @@ impl RasterTileProvider {
         self.tile_cache.lock().insert(index, TileState::Error);
     }
 
-    pub(crate) fn pack_tiles(&self, indices: &[WrappingTileIndex], canvas: &dyn Canvas) {
+    pub(crate) fn pack_tiles(&self, indices: &[WrappingTileIndex], canvas: &dyn Canvas) -> bool {
         let tiles = self.tile_cache.lock();
         let images = self.tile_images.lock();
 
-        for index in indices {
-            Self::pack_tile(&tiles, &images, &self.tile_schema, *index, canvas);
+        let mut packed_this_frame = 0;
 
-            if !Self::is_rendered(&tiles, *index) {
-                Self::pack_parent_tiles(&tiles, &images, &self.tile_schema, *index, canvas);
+        for index in indices {
+            if packed_this_frame >= MAX_TILE_PACKS_PER_FRAME {
+                return true;
             }
+
+            if Self::pack_tile(&tiles, &images, &self.tile_schema, *index, canvas) {
+                packed_this_frame += 1;
+            }
+        }
+
+        false
+    }
+
+    pub(crate) fn is_rendered(&self, index: WrappingTileIndex) -> bool {
+        let tiles = self.tile_cache.lock();
+
+        matches!(tiles.get(&index), Some(TileState::Rendered(_)))
+    }
+
+    pub(crate) fn rendered_tile(&self, index: WrappingTileIndex) -> Option<Arc<dyn PackedBundle>> {
+        let tiles = self.tile_cache.lock();
+
+        match tiles.get(&index) {
+            Some(TileState::Rendered(bundle)) => Some(bundle),
+            _ => None,
         }
     }
 
@@ -187,92 +216,39 @@ impl RasterTileProvider {
         tile_schema: &TileSchema,
         index: WrappingTileIndex,
         canvas: &dyn Canvas,
-    ) {
-        if Self::is_rendered(tiles, index) {
-            return;
+    ) -> bool {
+        if matches!(tiles.get(&index), Some(TileState::Rendered(_))) {
+            return false;
         }
 
-        if let Some(TileState::Loaded) = tiles.get(&index) {
-            let Some(image) = images.get(&TileIndex::from(index)) else {
-                return;
-            };
+        let Some(TileState::Loaded) = tiles.get(&index) else {
+            return false;
+        };
 
-            let Some(tile_bbox) = tile_schema.tile_bbox(index) else {
-                return;
-            };
+        let Some(image) = images.get(&TileIndex::from(index)) else {
+            return false;
+        };
 
-            let mut bundle = RenderBundle::default();
-            bundle.add_image(
-                image.clone(),
-                tile_bbox.into_quadrangle(),
-                ImagePaint { opacity: 255 },
-            );
+        let Some(tile_bbox) = tile_schema.tile_bbox(index) else {
+            return false;
+        };
 
-            let packed = canvas.pack_bundle(&bundle);
-            tiles.insert(index, TileState::Rendered(packed.into()));
-        }
-    }
+        let mut bundle = RenderBundle::default();
+        bundle.add_image(
+            image.clone(),
+            tile_bbox.into_quadrangle(),
+            ImagePaint { opacity: 255 },
+        );
 
-    fn pack_parent_tiles(
-        tiles: &Cache<WrappingTileIndex, TileState>,
-        images: &Cache<TileIndex, Arc<DecodedImage>>,
-        tile_schema: &TileSchema,
-        index: WrappingTileIndex,
-        canvas: &dyn Canvas,
-    ) {
-        let mut parent = Self::parent_index(index);
+        let packed = canvas.pack_bundle(&bundle);
+        tiles.insert(index, TileState::Rendered(packed.into()));
 
-        while let Some(parent_index) = parent {
-            Self::pack_tile(tiles, images, tile_schema, parent_index, canvas);
-
-            if Self::is_rendered(tiles, parent_index) {
-                return;
-            }
-
-            parent = Self::parent_index(parent_index);
-        }
-    }
-
-    fn is_rendered(tiles: &Cache<WrappingTileIndex, TileState>, index: WrappingTileIndex) -> bool {
-        matches!(tiles.get(&index), Some(TileState::Rendered(_)))
-    }
-
-    fn parent_index(index: WrappingTileIndex) -> Option<WrappingTileIndex> {
-        if index.z == 0 {
-            return None;
-        }
-
-        Some(WrappingTileIndex {
-            z: index.z - 1,
-            x: index.x.div_euclid(2),
-            y: index.y.div_euclid(2),
-            virtual_x: index.virtual_x.div_euclid(2),
-        })
-    }
-
-    fn get_rendered_or_parent(&self, index: WrappingTileIndex) -> Option<Arc<dyn PackedBundle>> {
-        let tiles = self.tile_cache.lock();
-
-        if let Some(TileState::Rendered(bundle)) = tiles.get(&index) {
-            return Some(bundle);
-        }
-
-        let mut parent = Self::parent_index(index);
-
-        while let Some(parent_index) = parent {
-            if let Some(TileState::Rendered(bundle)) = tiles.get(&parent_index) {
-                return Some(bundle);
-            }
-
-            parent = Self::parent_index(parent_index);
-        }
-
-        None
+        true
     }
 }
 
 impl TileProvider<()> for RasterTileProvider {
     fn get_tile(&self, index: WrappingTileIndex, _style_id: ()) -> Option<Arc<dyn PackedBundle>> {
-        self.get_rendered_or_parent(index)
+        self.rendered_tile(index)
     }
 }

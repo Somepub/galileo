@@ -187,6 +187,18 @@ impl TileSchema {
         ))
     }
 
+    // Returns an iterator over the tiles that are visible at the given z-level.
+    pub(crate) fn iter_tiles_at_z(
+        &self,
+        view: &MapView,
+        z: u32,
+    ) -> Option<impl Iterator<Item = WrappingTileIndex>> {
+        let resolution = self.lod_resolution(z)?;
+        let bounding_box = view.get_bbox()?;
+
+        self.iter_tiles_over_bbox(resolution, bounding_box)
+    }
+
     /// Select a level of detail for the given resolution.
     pub(crate) fn select_lod(&self, resolution: f64) -> Option<Lod> {
         if !resolution.is_finite() || self.lods.is_empty() {

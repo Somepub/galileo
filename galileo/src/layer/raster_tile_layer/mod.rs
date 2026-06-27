@@ -21,6 +21,8 @@ pub use provider::{RasterTileLoader, RestTileLoader};
 mod builder;
 pub use builder::RasterTileLayerBuilder;
 
+const FALLBACK_LEVELS: u32 = 3;
+
 /// Raster tile layers load prerendered tile sets using [tile loader](RasterTileLoader) and render them to the map.
 pub struct RasterTileLayer {
     tile_loader: Arc<dyn RasterTileLoader>,
@@ -80,21 +82,61 @@ impl RasterTileLayer {
         self.tile_container.set_fade_in_duration(duration);
     }
 
-    fn update_displayed_tiles(&self, view: &MapView, canvas: &dyn Canvas) {
+    fn visible_tile_indices(&self, view: &MapView) -> Vec<WrappingTileIndex> {
         let Some(tile_iter) = self.tile_schema.iter_tiles(view) else {
-            return;
+            return Vec::new();
         };
 
-        let needed_indices: Vec<_> = tile_iter.collect();
+        tile_iter.collect()
+    }
 
-        self.tile_container
-            .tile_provider
-            .pack_tiles(&needed_indices, canvas);
-        let requires_redraw = self
-            .tile_container
-            .update_displayed_tiles(needed_indices, ());
+    fn fallback_z_levels(&self, exact_z: u32) -> Vec<u32> {
+        let min_z = exact_z.saturating_sub(FALLBACK_LEVELS);
+        (min_z..exact_z).collect()
+    }
 
-        if requires_redraw && let Some(messenger) = &self.messenger {
+    fn fallback_tile_indices(&self, view: &MapView, exact_z: u32) -> Vec<WrappingTileIndex> {
+        let mut result = Vec::new();
+
+        for z in self.fallback_z_levels(exact_z) {
+            let Some(iter) = self.tile_schema.iter_tiles_at_z(view, z) else {
+                continue;
+            };
+
+            for index in iter {
+                push_unique(&mut result, index);
+            }
+        }
+
+        result
+    }
+
+    fn exact_tiles_missing(&self, indices: &[WrappingTileIndex]) -> bool {
+        indices
+            .iter()
+            .any(|index| !self.tile_container.tile_provider.is_rendered(*index))
+    }
+
+    fn draw_tiles_by_indices(&self, indices: &[WrappingTileIndex], canvas: &mut dyn Canvas) {
+        let bundles: Vec<_> = indices
+            .iter()
+            .filter_map(|index| self.tile_container.tile_provider.rendered_tile(*index))
+            .collect();
+
+        if bundles.is_empty() {
+            return;
+        }
+
+        let to_render: Vec<_> = bundles
+            .iter()
+            .map(|bundle| BundleToDraw::new(&**bundle, 1.0, Vector2::default()))
+            .collect();
+
+        canvas.draw_bundles(&to_render, RenderOptions::default());
+    }
+
+    fn request_redraw(&self) {
+        if let Some(messenger) = &self.messenger {
             messenger.request_redraw();
         }
     }
@@ -123,6 +165,10 @@ impl RasterTileLayer {
             Err(err) => {
                 log::debug!("Failed to load tile: {err}");
                 tiles.tile_provider.set_error(index);
+
+                if let Some(messenger) = messenger {
+                    messenger.request_redraw();
+                }
             }
         }
     }
@@ -133,6 +179,7 @@ impl RasterTileLayer {
             for index in iter {
                 let tile_provider = self.tile_loader.clone();
                 let messenger = self.messenger.clone();
+
                 Self::load_tile(index, tile_provider, self.tile_container.clone(), messenger).await;
             }
         }
@@ -146,7 +193,36 @@ impl RasterTileLayer {
 
 impl Layer for RasterTileLayer {
     fn render(&self, view: &MapView, canvas: &mut dyn Canvas) {
-        self.update_displayed_tiles(view, canvas);
+        let exact_indices = self.visible_tile_indices(view);
+
+        if exact_indices.is_empty() {
+            return;
+        }
+
+        let needs_more_exact_pack_frames = self
+            .tile_container
+            .tile_provider
+            .pack_tiles(&exact_indices, canvas);
+
+        let requires_redraw = self
+            .tile_container
+            .update_displayed_tiles(exact_indices.clone(), ());
+
+        let exact_z = exact_indices[0].z;
+        let exact_missing = self.exact_tiles_missing(&exact_indices);
+
+        let mut needs_more_fallback_pack_frames = false;
+
+        if exact_missing {
+            let fallback_indices = self.fallback_tile_indices(view, exact_z);
+
+            needs_more_fallback_pack_frames = self
+                .tile_container
+                .tile_provider
+                .pack_tiles(&fallback_indices, canvas);
+
+            self.draw_tiles_by_indices(&fallback_indices, canvas);
+        }
 
         let displayed_tiles = self.tile_container.tiles.lock();
         let to_render: Vec<_> = displayed_tiles
@@ -155,33 +231,39 @@ impl Layer for RasterTileLayer {
             .collect();
 
         canvas.draw_bundles(&to_render, RenderOptions::default());
+
+        if requires_redraw || needs_more_exact_pack_frames || needs_more_fallback_pack_frames {
+            self.request_redraw();
+        }
     }
 
     fn prepare(&self, view: &MapView) {
-        if let Some(iter) = self.tile_schema.iter_tiles(view) {
-            for index in iter {
-                /*
-                    Load parent first, then exact tile.
-                    Parent tile gives us a fallback while exact tile is still loading.
-                */
-                if let Some(parent) = parent_tile_index(index) {
-                    let tile_provider = self.tile_loader.clone();
-                    let container = self.tile_container.clone();
-                    let messenger = self.messenger.clone();
+        let exact_indices = self.visible_tile_indices(view);
 
-                    crate::async_runtime::spawn(async move {
-                        Self::load_tile(parent, tile_provider, container, messenger).await;
-                    });
-                }
+        if exact_indices.is_empty() {
+            return;
+        }
 
-                let tile_provider = self.tile_loader.clone();
-                let container = self.tile_container.clone();
-                let messenger = self.messenger.clone();
+        let exact_z = exact_indices[0].z;
 
-                crate::async_runtime::spawn(async move {
-                    Self::load_tile(index, tile_provider, container, messenger).await;
-                });
-            }
+        for fallback_index in self.fallback_tile_indices(view, exact_z) {
+            let tile_provider = self.tile_loader.clone();
+            let container = self.tile_container.clone();
+            let messenger = self.messenger.clone();
+
+            crate::async_runtime::spawn(async move {
+                Self::load_tile(fallback_index, tile_provider, container, messenger).await;
+            });
+        }
+
+        for index in exact_indices {
+            let tile_provider = self.tile_loader.clone();
+            let container = self.tile_container.clone();
+            let messenger = self.messenger.clone();
+
+            crate::async_runtime::spawn(async move {
+                Self::load_tile(index, tile_provider, container, messenger).await;
+            });
         }
     }
 
@@ -206,15 +288,8 @@ impl Layer for RasterTileLayer {
     }
 }
 
-fn parent_tile_index(index: WrappingTileIndex) -> Option<WrappingTileIndex> {
-    if index.z == 0 {
-        return None;
+fn push_unique(indices: &mut Vec<WrappingTileIndex>, index: WrappingTileIndex) {
+    if !indices.contains(&index) {
+        indices.push(index);
     }
-
-    Some(WrappingTileIndex {
-        z: index.z - 1,
-        x: index.x.div_euclid(2),
-        y: index.y.div_euclid(2),
-        virtual_x: index.virtual_x.div_euclid(2),
-    })
 }
