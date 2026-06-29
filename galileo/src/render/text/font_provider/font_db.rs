@@ -38,6 +38,10 @@ impl FontProvider for FontdbFontProvider {
 
         match source {
             Source::Binary(data) => Some((Arc::new((*data).as_ref().to_vec()), index)),
+
+            Source::SharedFile(_, data) => Some((Arc::new((*data).as_ref().to_vec()), index)),
+
+            Source::File(_) => None,
         }
     }
 
