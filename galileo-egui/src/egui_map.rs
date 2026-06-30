@@ -335,7 +335,7 @@ impl EguiMapState {
 
         // Fix desktop (win) beep problem with keyboard focus
         if self.event_processor.is_dragging() || response.hovered() {
-            let wants_kb = ui.ctx().wants_keyboard_input();
+            let wants_kb = ui.ctx().egui_wants_keyboard_input();
 
             if wants_kb {
                 let clicked_map = ui.input(|input_state| {
