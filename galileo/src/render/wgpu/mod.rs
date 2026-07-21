@@ -1417,7 +1417,7 @@ impl WgpuPackedBundle {
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::VERTEX,
                 contents: bytes,
             });
 
