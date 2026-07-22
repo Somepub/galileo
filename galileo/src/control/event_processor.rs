@@ -2,8 +2,8 @@ use galileo_types::cartesian::{CartesianPoint2d, Point2};
 use web_time::SystemTime;
 
 use crate::control::{
-    EventPropagation, MouseButton, MouseButtonsState, MouseEvent, RawUserEvent, TouchId, UserEvent,
-    UserEventHandler,
+    EventPropagation, MouseButton, MouseButtonState, MouseButtonsState, MouseEvent, RawUserEvent,
+    TouchId, UserEvent, UserEventHandler,
 };
 use crate::map::Map;
 
@@ -62,9 +62,20 @@ impl EventProcessor {
         self.handlers.push(handler);
     }
 
-    /// Returns true if the processor is currently tracking dgragging by the pointer.
+    /// Returns true if the processor is currently tracking dragging by the pointer.
     pub fn is_dragging(&self) -> bool {
         self.drag_target.is_some()
+    }
+
+    /// Returns true while any mouse button known to the processor is held down.
+    ///
+    /// This can be true before a drag crosses its movement threshold. Input adapters should keep
+    /// forwarding pointer events while this is true so a release outside their surface is not
+    /// lost and the button state cannot become stuck.
+    pub fn is_pointer_down(&self) -> bool {
+        self.buttons_state.left == MouseButtonState::Pressed
+            || self.buttons_state.middle == MouseButtonState::Pressed
+            || self.buttons_state.right == MouseButtonState::Pressed
     }
 
     /// Handles the event.
@@ -127,7 +138,14 @@ impl EventProcessor {
                 self.buttons_state.set_released(button);
                 let mut events = vec![UserEvent::ButtonReleased(button, self.get_mouse_event())];
 
-                if (now.duration_since(self.last_pressed_time)).unwrap_or_default() < CLICK_TIMEOUT
+                let stayed_within_click_distance = self
+                    .pointer_position
+                    .taxicab_distance(&self.pointer_pressed_position)
+                    <= DRAG_THRESHOLD;
+
+                if stayed_within_click_distance
+                    && (now.duration_since(self.last_pressed_time)).unwrap_or_default()
+                        < CLICK_TIMEOUT
                 {
                     events.push(UserEvent::Click(button, self.get_mouse_event()));
 
@@ -278,5 +296,58 @@ impl EventProcessor {
             screen_pointer_position,
             buttons: self.buttons_state,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_near_press_produces_click() {
+        let mut processor = EventProcessor::default();
+        processor.process(RawUserEvent::PointerMoved(Point2::new(100.0, 100.0)));
+        processor.process(RawUserEvent::ButtonPressed(MouseButton::Left));
+        processor.process(RawUserEvent::PointerMoved(Point2::new(101.0, 101.0)));
+
+        let events = processor
+            .process(RawUserEvent::ButtonReleased(MouseButton::Left))
+            .expect("button release must produce events");
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, UserEvent::Click(..)))
+        );
+    }
+
+    #[test]
+    fn release_after_pointer_crosses_drag_threshold_does_not_click() {
+        let mut processor = EventProcessor::default();
+        processor.process(RawUserEvent::PointerMoved(Point2::new(100.0, 100.0)));
+        processor.process(RawUserEvent::ButtonPressed(MouseButton::Left));
+        processor.process(RawUserEvent::PointerMoved(Point2::new(104.0, 100.0)));
+
+        let events = processor
+            .process(RawUserEvent::ButtonReleased(MouseButton::Left))
+            .expect("button release must produce events");
+
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, UserEvent::Click(..)))
+        );
+    }
+
+    #[test]
+    fn pointer_down_tracks_press_before_drag_and_clears_on_release() {
+        let mut processor = EventProcessor::default();
+
+        processor.process(RawUserEvent::ButtonPressed(MouseButton::Left));
+        assert!(processor.is_pointer_down());
+        assert!(!processor.is_dragging());
+
+        processor.process(RawUserEvent::ButtonReleased(MouseButton::Left));
+        assert!(!processor.is_pointer_down());
     }
 }

@@ -334,7 +334,13 @@ impl EguiMapState {
         };
 
         // Fix desktop (win) beep problem with keyboard focus
-        if self.event_processor.is_dragging() || response.hovered() {
+        // Keep receiving events from a pointer press that began on the map even when the pointer
+        // moves over another widget before the drag threshold is crossed. Otherwise its release
+        // is dropped and Galileo keeps the mouse button stuck in the pressed state.
+        if self.event_processor.is_dragging()
+            || self.event_processor.is_pointer_down()
+            || response.hovered()
+        {
             let wants_kb = ui.ctx().egui_wants_keyboard_input();
 
             if wants_kb {
@@ -594,10 +600,28 @@ impl EguiMapState {
 
     fn process_events(&mut self, map: &mut Map, events: &[Event], offset: [f32; 2]) {
         for event in events {
+            // Egui includes the authoritative pointer position on button events, but does not
+            // guarantee a separate PointerMoved event immediately before them. Keep Galileo's
+            // pointer state in sync before changing the button state; otherwise a click after
+            // moving the cursor can be interpreted as a drag from the previous click position.
+            if let Event::PointerButton { pos, .. } = event {
+                self.event_processor.handle(
+                    RawUserEvent::PointerMoved(Self::local_pointer_position(*pos, offset)),
+                    map,
+                );
+            }
+
             if let Some(raw_event) = Self::convert_event(event, offset) {
                 self.event_processor.handle(raw_event, map);
             }
         }
+    }
+
+    fn local_pointer_position(position: egui::Pos2, offset: [f32; 2]) -> Point2 {
+        Point2::new(
+            (position.x + offset[0]) as f64,
+            (position.y + offset[1]) as f64,
+        )
     }
 
     fn convert_event(event: &Event, offset: [f32; 2]) -> Option<RawUserEvent> {
@@ -617,14 +641,9 @@ impl EguiMapState {
                     false => RawUserEvent::ButtonReleased(button),
                 })
             }
-            Event::PointerMoved(position) => {
-                let scale = 1.0;
-                let pointer_position = Point2::new(
-                    (position.x + offset[0]) as f64 / scale,
-                    (position.y + offset[1]) as f64 / scale,
-                );
-                Some(RawUserEvent::PointerMoved(pointer_position))
-            }
+            Event::PointerMoved(position) => Some(RawUserEvent::PointerMoved(
+                Self::local_pointer_position(*position, offset),
+            )),
             #[cfg(not(target_arch = "wasm32"))]
             Event::MouseWheel { delta, .. } => {
                 let zoom = delta[1] as f64;
