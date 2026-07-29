@@ -3,18 +3,19 @@ use web_time::SystemTime;
 
 use crate::control::{
     EventPropagation, MouseButton, MouseButtonState, MouseButtonsState, MouseEvent, RawUserEvent,
-    TouchId, UserEvent, UserEventHandler,
+    TouchEvent, TouchId, UserEvent, UserEventHandler,
 };
 use crate::map::Map;
 
 const DRAG_THRESHOLD: f64 = 3.0;
+const MIN_PINCH_DISTANCE: f64 = 1.0;
 const CLICK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 const DBL_CLICK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 struct TouchInfo {
     id: TouchId,
     start_position: Point2,
-    _start_time: SystemTime,
+    start_time: SystemTime,
     prev_position: Point2,
 }
 
@@ -27,6 +28,7 @@ pub struct EventProcessor {
     pointer_position: Point2,
     pointer_pressed_position: Point2,
     touches: Vec<TouchInfo>,
+    touch_gesture_was_multitouch: bool,
 
     buttons_state: MouseButtonsState,
 
@@ -43,6 +45,7 @@ impl Default for EventProcessor {
             pointer_position: Default::default(),
             pointer_pressed_position: Default::default(),
             touches: Vec::new(),
+            touch_gesture_was_multitouch: false,
             buttons_state: Default::default(),
             last_pressed_time: SystemTime::UNIX_EPOCH,
             last_click_time: SystemTime::UNIX_EPOCH,
@@ -76,6 +79,11 @@ impl EventProcessor {
         self.buttons_state.left == MouseButtonState::Pressed
             || self.buttons_state.middle == MouseButtonState::Pressed
             || self.buttons_state.right == MouseButtonState::Pressed
+    }
+
+    /// Returns true while at least one direct-touch contact is active.
+    pub fn has_active_touches(&self) -> bool {
+        !self.touches.is_empty()
     }
 
     /// Handles the event.
@@ -209,70 +217,38 @@ impl EventProcessor {
                 self.touches.push(TouchInfo {
                     id: touch.touch_id,
                     start_position: touch.position,
-                    _start_time: now,
+                    start_time: now,
                     prev_position: touch.position,
                 });
 
+                if self.touches.len() > 1 {
+                    self.touch_gesture_was_multitouch = true;
+                    self.drag_target = None;
+                }
+
                 None
             }
-            RawUserEvent::TouchMove(touch) => {
-                let touch_info = self.touches.iter().find(|t| t.id == touch.touch_id)?;
-                let position = touch.position;
-
-                let mut events = vec![];
-
-                if self.touches.len() == 1 {
-                    let mut is_dragging = self.drag_target.is_some();
-                    if self.drag_target.is_none()
-                        && position.taxicab_distance(&touch_info.start_position) > DRAG_THRESHOLD
-                    {
-                        events.push(UserEvent::DragStarted(
-                            MouseButton::Other,
-                            self.get_mouse_event_pos(touch_info.start_position),
-                        ));
-
-                        is_dragging = true
-                    }
-
-                    if is_dragging {
-                        events.push(UserEvent::Drag(
-                            MouseButton::Other,
-                            position - touch_info.prev_position,
-                            self.get_mouse_event_pos(position),
-                        ));
-                    }
-                } else if self.touches.len() == 2 {
-                    let Some(other_touch) = self.touches.iter().find(|t| t.id != touch_info.id)
-                    else {
-                        log::warn!("Unexpected touch id");
-                        return None;
-                    };
-
-                    let distance = (other_touch.prev_position - position).magnitude();
-                    let prev_distance =
-                        (other_touch.prev_position - touch_info.prev_position).magnitude();
-                    let zoom = prev_distance / distance;
-
-                    events.push(UserEvent::Zoom(zoom, other_touch.prev_position))
-                }
-
-                for touch_info in &mut self.touches {
-                    if touch_info.id == touch.touch_id {
-                        touch_info.prev_position = position;
-                    }
-                }
-
-                Some(events)
-            }
+            RawUserEvent::TouchMove(touch) => self.process_touch_moves(&[touch]),
+            RawUserEvent::TouchMoveBatch(touches) => self.process_touch_moves(&touches),
             RawUserEvent::TouchEnd(touch) => {
-                for i in 0..self.touches.len() {
-                    if self.touches[i].id == touch.touch_id {
-                        self.touches.remove(i);
-                        break;
-                    }
-                }
-
                 let mut events = vec![];
+                let was_only_touch = self.touches.len() == 1;
+                let tap = self
+                    .touches
+                    .iter()
+                    .find(|tracked| tracked.id == touch.touch_id)
+                    .map(|tracked| {
+                        was_only_touch
+                            && !self.touch_gesture_was_multitouch
+                            && self.drag_target.is_none()
+                            && touch.position.taxicab_distance(&tracked.start_position)
+                                <= DRAG_THRESHOLD
+                            && now.duration_since(tracked.start_time).unwrap_or_default()
+                                < CLICK_TIMEOUT
+                    })
+                    .unwrap_or(false);
+
+                self.touches.retain(|tracked| tracked.id != touch.touch_id);
 
                 if self.drag_target.is_some() && self.touches.is_empty() {
                     self.drag_target = None;
@@ -281,10 +257,108 @@ impl EventProcessor {
                         self.get_mouse_event_pos(touch.position),
                     ));
                 }
+                if tap {
+                    events.push(UserEvent::Click(
+                        MouseButton::Left,
+                        self.get_mouse_event_pos(touch.position),
+                    ));
+                    if now.duration_since(self.last_click_time).unwrap_or_default()
+                        < DBL_CLICK_TIMEOUT
+                    {
+                        events.push(UserEvent::DoubleClick(
+                            MouseButton::Left,
+                            self.get_mouse_event_pos(touch.position),
+                        ));
+                    }
+                    self.last_click_time = now;
+                }
+                if self.touches.is_empty() {
+                    self.touch_gesture_was_multitouch = false;
+                }
 
                 Some(events)
             }
         }
+    }
+
+    fn process_touch_moves(&mut self, moves: &[TouchEvent]) -> Option<Vec<UserEvent>> {
+        if moves.is_empty() {
+            return None;
+        }
+
+        let mut events = Vec::new();
+        if self.touches.len() == 1 {
+            let touch_info = &self.touches[0];
+            let position = moves
+                .iter()
+                .rev()
+                .find(|event| event.touch_id == touch_info.id)?
+                .position;
+            let mut is_dragging = self.drag_target.is_some();
+            if self.drag_target.is_none()
+                && position.taxicab_distance(&touch_info.start_position) > DRAG_THRESHOLD
+            {
+                events.push(UserEvent::DragStarted(
+                    MouseButton::Other,
+                    self.get_mouse_event_pos(touch_info.start_position),
+                ));
+                is_dragging = true;
+            }
+            if is_dragging {
+                events.push(UserEvent::Drag(
+                    MouseButton::Other,
+                    position - touch_info.prev_position,
+                    self.get_mouse_event_pos(position),
+                ));
+            }
+            self.touches[0].prev_position = position;
+        } else {
+            let previous_positions = self
+                .touches
+                .iter()
+                .map(|touch| touch.prev_position)
+                .collect::<Vec<_>>();
+            for movement in moves {
+                if let Some(touch) = self
+                    .touches
+                    .iter_mut()
+                    .find(|tracked| tracked.id == movement.touch_id)
+                {
+                    touch.prev_position = movement.position;
+                }
+            }
+
+            if self.touches.len() == 2 {
+                let previous_distance = (previous_positions[1] - previous_positions[0]).magnitude();
+                let current_distance =
+                    (self.touches[1].prev_position - self.touches[0].prev_position).magnitude();
+                if previous_distance >= MIN_PINCH_DISTANCE && current_distance >= MIN_PINCH_DISTANCE
+                {
+                    let zoom = previous_distance / current_distance;
+                    if zoom.is_finite() && zoom > 0.0 {
+                        let current_positions =
+                            [self.touches[0].prev_position, self.touches[1].prev_position];
+                        let movement = [
+                            (current_positions[0] - previous_positions[0]).magnitude(),
+                            (current_positions[1] - previous_positions[1]).magnitude(),
+                        ];
+                        let (stationary, moving) = if movement[0] <= movement[1] {
+                            (0, 1)
+                        } else {
+                            (1, 0)
+                        };
+                        let anchor = if movement[stationary] <= movement[moving] * 0.35 {
+                            current_positions[stationary]
+                        } else {
+                            midpoint(current_positions[0], current_positions[1])
+                        };
+                        events.push(UserEvent::Pinch { zoom, anchor });
+                    }
+                }
+            }
+        }
+
+        Some(events)
     }
 
     fn get_mouse_event(&self) -> MouseEvent {
@@ -299,9 +373,17 @@ impl EventProcessor {
     }
 }
 
+fn midpoint(first: Point2, second: Point2) -> Point2 {
+    Point2::new(
+        (first.x() + second.x()) * 0.5,
+        (first.y() + second.y()) * 0.5,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::TouchEvent;
 
     #[test]
     fn release_near_press_produces_click() {
@@ -349,5 +431,140 @@ mod tests {
 
         processor.process(RawUserEvent::ButtonReleased(MouseButton::Left));
         assert!(!processor.is_pointer_down());
+    }
+
+    #[test]
+    fn pinch_batches_both_fingers_into_one_stable_zoom() {
+        let mut processor = EventProcessor::default();
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 1,
+            position: Point2::new(0.0, 0.0),
+        }));
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 2,
+            position: Point2::new(10.0, 0.0),
+        }));
+
+        let events = processor
+            .process(RawUserEvent::TouchMoveBatch(vec![
+                TouchEvent {
+                    touch_id: 1,
+                    position: Point2::new(-1.0, 0.0),
+                },
+                TouchEvent {
+                    touch_id: 2,
+                    position: Point2::new(11.0, 0.0),
+                },
+            ]))
+            .unwrap();
+
+        assert_eq!(events.len(), 1);
+        assert_pinch(&events, 10.0 / 12.0, 5.0);
+    }
+
+    #[test]
+    fn parallel_two_finger_motion_does_not_change_zoom() {
+        let mut processor = EventProcessor::default();
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 1,
+            position: Point2::new(0.0, 0.0),
+        }));
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 2,
+            position: Point2::new(10.0, 0.0),
+        }));
+
+        let events = processor
+            .process(RawUserEvent::TouchMoveBatch(vec![
+                TouchEvent {
+                    touch_id: 1,
+                    position: Point2::new(2.0, 0.0),
+                },
+                TouchEvent {
+                    touch_id: 2,
+                    position: Point2::new(12.0, 0.0),
+                },
+            ]))
+            .unwrap();
+
+        assert_pinch(&events, 1.0, 7.0);
+    }
+
+    #[test]
+    fn stationary_thumb_is_the_pinch_anchor() {
+        let mut processor = EventProcessor::default();
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 1,
+            position: Point2::new(20.0, 30.0),
+        }));
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 2,
+            position: Point2::new(100.0, 30.0),
+        }));
+
+        let events = processor
+            .process(RawUserEvent::TouchMoveBatch(vec![TouchEvent {
+                touch_id: 2,
+                position: Point2::new(140.0, 30.0),
+            }]))
+            .unwrap();
+
+        assert_pinch(&events, 80.0 / 120.0, 20.0);
+    }
+
+    #[test]
+    fn direct_touch_tap_clicks_but_pinch_release_does_not() {
+        let mut processor = EventProcessor::default();
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 1,
+            position: Point2::new(4.0, 5.0),
+        }));
+        let tap = processor
+            .process(RawUserEvent::TouchEnd(TouchEvent {
+                touch_id: 1,
+                position: Point2::new(4.0, 5.0),
+            }))
+            .unwrap();
+        assert!(
+            tap.iter()
+                .any(|event| matches!(event, UserEvent::Click(..)))
+        );
+
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 1,
+            position: Point2::new(0.0, 0.0),
+        }));
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 2,
+            position: Point2::new(10.0, 0.0),
+        }));
+        processor.process(RawUserEvent::TouchEnd(TouchEvent {
+            touch_id: 1,
+            position: Point2::new(0.0, 0.0),
+        }));
+        let pinch_release = processor
+            .process(RawUserEvent::TouchEnd(TouchEvent {
+                touch_id: 2,
+                position: Point2::new(10.0, 0.0),
+            }))
+            .unwrap();
+        assert!(
+            !pinch_release
+                .iter()
+                .any(|event| matches!(event, UserEvent::Click(..)))
+        );
+    }
+
+    fn assert_pinch(events: &[UserEvent], zoom: f64, anchor_x: f64) {
+        let UserEvent::Pinch {
+            zoom: actual_zoom,
+            anchor,
+        } = &events[0]
+        else {
+            panic!("expected pinch event");
+        };
+
+        assert!((actual_zoom - zoom).abs() < f64::EPSILON);
+        assert!((anchor.x() - anchor_x).abs() < f64::EPSILON);
     }
 }

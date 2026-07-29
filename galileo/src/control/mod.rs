@@ -55,6 +55,8 @@ pub enum RawUserEvent {
     TouchStart(TouchEvent),
     /// Existing touch moved.
     TouchMove(TouchEvent),
+    /// Existing touches moved during the same input frame.
+    TouchMoveBatch(Vec<TouchEvent>),
     /// Existing touch was released.
     TouchEnd(TouchEvent),
 }
@@ -93,6 +95,14 @@ pub enum UserEvent {
     /// Zoom is called around a point. This is different from [`UserEvent::Scroll`], as it is not produced by a mouse
     /// but rather by multi-tough gestures. The first parameter is zoom delta value.
     Zoom(f64, Point2),
+
+    /// Zoom produced by a two-finger gesture.
+    Pinch {
+        /// Resolution multiplier between the previous and current touch distance.
+        zoom: f64,
+        /// Screen point that remains geographically fixed while zooming.
+        anchor: Point2,
+    },
 }
 
 /// Value returned by an [`UserEventHandler`] to indicate the status of the event.

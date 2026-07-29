@@ -339,6 +339,7 @@ impl EguiMapState {
         // is dropped and Galileo keeps the mouse button stuck in the pressed state.
         if self.event_processor.is_dragging()
             || self.event_processor.is_pointer_down()
+            || self.event_processor.has_active_touches()
             || response.hovered()
         {
             let wants_kb = ui.ctx().egui_wants_keyboard_input();
@@ -384,7 +385,7 @@ impl EguiMapState {
                                     button: egui::PointerButton::Primary,
                                     pressed: false,
                                     ..
-                                }
+                                } | egui::Event::Touch { .. }
                             );
                         }
 
@@ -599,7 +600,39 @@ impl EguiMapState {
     }
 
     fn process_events(&mut self, map: &mut Map, events: &[Event], offset: [f32; 2]) {
+        let contains_touch = events
+            .iter()
+            .any(|event| matches!(event, Event::Touch { .. }));
+        let suppress_synthesized_pointer = cfg!(target_os = "android")
+            && (contains_touch || self.event_processor.has_active_touches());
+        let mut pending_touch_moves = Vec::new();
+
         for event in events {
+            if let Event::Touch {
+                id,
+                phase: egui::TouchPhase::Move,
+                pos,
+                ..
+            } = event
+            {
+                pending_touch_moves.push(TouchEvent {
+                    touch_id: id.0,
+                    position: Self::local_pointer_position(*pos, offset),
+                });
+                continue;
+            }
+
+            if suppress_synthesized_pointer && !matches!(event, Event::Touch { .. }) {
+                continue;
+            }
+
+            if !pending_touch_moves.is_empty() {
+                self.event_processor.handle(
+                    RawUserEvent::TouchMoveBatch(std::mem::take(&mut pending_touch_moves)),
+                    map,
+                );
+            }
+
             // Egui includes the authoritative pointer position on button events, but does not
             // guarantee a separate PointerMoved event immediately before them. Keep Galileo's
             // pointer state in sync before changing the button state; otherwise a click after
@@ -614,6 +647,11 @@ impl EguiMapState {
             if let Some(raw_event) = Self::convert_event(event, offset) {
                 self.event_processor.handle(raw_event, map);
             }
+        }
+
+        if !pending_touch_moves.is_empty() {
+            self.event_processor
+                .handle(RawUserEvent::TouchMoveBatch(pending_touch_moves), map);
         }
     }
 
@@ -682,7 +720,7 @@ impl EguiMapState {
             } => {
                 let event = TouchEvent {
                     touch_id: id.0,
-                    position: Point2::new(pos.x as f64, pos.y as f64),
+                    position: Self::local_pointer_position(*pos, offset),
                 };
 
                 match phase {

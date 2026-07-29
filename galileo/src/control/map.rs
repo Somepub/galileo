@@ -335,6 +335,20 @@ impl UserEventHandler for MapController {
 
                 EventPropagation::Stop
             }
+            UserEvent::Pinch { zoom, anchor } => {
+                let target_resolution = map.view().resolution() * zoom;
+
+                if target_resolution < self.config.min_resolution
+                    || target_resolution > self.config.max_resolution
+                {
+                    return EventPropagation::Stop;
+                }
+
+                let target = map.view().zoom(*zoom, *anchor);
+                map.set_view(self.adjust_target_view(target));
+
+                EventPropagation::Stop
+            }
             UserEvent::Click(
                 _,
                 MouseEvent {
