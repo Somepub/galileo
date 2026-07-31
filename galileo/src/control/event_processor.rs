@@ -9,8 +9,8 @@ use crate::map::Map;
 
 const DRAG_THRESHOLD: f64 = 3.0;
 const MIN_PINCH_DISTANCE: f64 = 1.0;
-const CLICK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
-const DBL_CLICK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+const CLICK_TIMEOUT: web_time::Duration = web_time::Duration::from_millis(200);
+const DBL_CLICK_TIMEOUT: web_time::Duration = web_time::Duration::from_millis(500);
 
 struct TouchInfo {
     id: TouchId,

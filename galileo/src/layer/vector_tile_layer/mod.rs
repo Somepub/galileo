@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::time::Duration;
+use web_time::Duration;    
 
 use galileo_mvt::{MvtFeature, MvtGeometry};
 use galileo_types::MultiPolygon;

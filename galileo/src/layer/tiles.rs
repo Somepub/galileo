@@ -1,7 +1,7 @@
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use web_time::Duration;    
 
 use ahash::HashSet;
 use ordered_hash_map::OrderedHashMap;

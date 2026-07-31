@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use web_time::Duration;    
 
 use bytes::Bytes;
 
@@ -393,7 +393,7 @@ impl VectorTileLayerBuilder {
     ///             index.z, index.x, index.y
     ///         )
     ///     })
-    ///     .with_fade_in_duration(std::time::Duration::from_millis(500))
+    ///     .with_fade_in_duration(web_time::Duration::from_millis(500))
     ///     .build()?;
     /// # Ok::<(), galileo::error::GalileoError>(())
     /// ```

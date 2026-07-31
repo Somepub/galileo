@@ -1,4 +1,4 @@
-use std::time::Duration;
+use web_time::Duration;    
 
 use either::Either;
 use galileo_mvt::{MvtFeature, MvtGeometry, MvtLayer, MvtPolygon, MvtTile};
