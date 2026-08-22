@@ -1,4 +1,4 @@
-use web_time::Duration;    
+use web_time::Duration;
 
 use galileo_types::cartesian::Vector2;
 

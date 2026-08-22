@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use web_time::Duration;    
+use web_time::Duration;
 
 use bytes::Bytes;
 

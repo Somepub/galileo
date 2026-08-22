@@ -1,7 +1,7 @@
 //! [`RenderBundle`] is used to store primitives and prepare them for rendering with the rendering backend.
 
 use std::sync::Arc;
-use web_time::Duration;    
+use web_time::Duration;
 
 use galileo_types::Polygon;
 use galileo_types::cartesian::{CartesianPoint3d, Point2, Vector2};

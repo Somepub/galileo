@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::sync::{Arc, Weak};
-use web_time::Duration;    
+use web_time::Duration;
 
 use ahash::HashMap;
 use cfg_if::cfg_if;
@@ -608,7 +608,7 @@ impl WgpuRenderer {
 
         if let Err(err) = self.device.poll(wgpu::PollType::Wait {
             submission_index: None,
-            timeout: Some(web_time::Duration::from_secs(60)),  
+            timeout: Some(web_time::Duration::from_secs(60)),
         }) {
             log::error!("polling device failed: {err:?}");
         }
