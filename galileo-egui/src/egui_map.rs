@@ -162,6 +162,8 @@ pub struct EguiMapState {
     pending_size_streak: u8,
 }
 
+const MIN_USABLE_PHYSICAL_SIZE: u32 = 2;
+
 impl EguiMapState {
     /// Creates a new instance of the state.
     ///
@@ -296,9 +298,18 @@ impl EguiMapState {
             );
         }
 
+        // A hidden or collapsed host (tab switch, detached panel) reports a zero logical size.
+        // Never propagate that into the map: MapView::map_to_screen_center_transform returns None
+        // for a zero-sized view, so the map would render blank until something resized it again.
+        let size_usable = physical_w >= MIN_USABLE_PHYSICAL_SIZE && physical_h >= MIN_USABLE_PHYSICAL_SIZE;
+
         // Android resizes every frame, so we need to check if the size has changed
         // This is probably a quick fix and need thorough testing to find out the root cause
-        let needs_resize = if cfg!(target_os = "android") {
+        let needs_resize = if !size_usable {
+            self.pending_physical_size = None;
+            self.pending_size_streak = 0;
+            false
+        } else if cfg!(target_os = "android") {
             let new_size = [physical_w, physical_h];
 
             let big_enough = new_size[0] >= 200 && new_size[1] >= 200;
@@ -326,11 +337,9 @@ impl EguiMapState {
                 }
             }
         } else {
-            let renderer_size_f = self.renderer.size().cast::<f32>();
-            let physical_size = logical_size * pixels_per_point;
+            let renderer_size = self.renderer.size();
 
-            physical_size[0] != renderer_size_f.width()
-                || physical_size[1] != renderer_size_f.height()
+            renderer_size.width() as u32 != physical_w || renderer_size.height() as u32 != physical_h
         };
 
         // Fix desktop (win) beep problem with keyboard focus
@@ -411,7 +420,9 @@ impl EguiMapState {
 
             map.animate();
 
-            if needs_resize {
+            let view_size_lost = size_usable && map.view().size().is_zero();
+
+            if needs_resize || view_size_lost {
                 self.map_ready = true;
 
                 // This is the expensive call that:
@@ -449,7 +460,11 @@ impl EguiMapState {
 
         if self.requires_redraw.swap(false, Ordering::Relaxed) {
             let map = map_handle.read();
-            self.draw(&map);
+            if map.view().size().is_zero() {
+                self.requires_redraw.store(true, Ordering::Relaxed);
+            } else {
+                self.draw(&map);
+            }
         }
 
         let renderer_size = self.renderer.size().cast::<f32>();
@@ -540,17 +555,10 @@ impl EguiMapState {
 
         // Resize the renderer to physical size (accounting for pixel density)
         // Not sure if this correct approach for Android
-        let physical_size = if cfg!(target_os = "android") {
-            Size::new(
-                (logical_size.x * pixels_per_point).round().max(1.0) as u32,
-                (logical_size.y * pixels_per_point).round().max(1.0) as u32,
-            )
-        } else {
-            Size::new(
-                (logical_size.x * pixels_per_point) as u32,
-                (logical_size.y * pixels_per_point) as u32,
-            )
-        };
+        let physical_size = Size::new(
+            (logical_size.x * pixels_per_point).round().max(1.0) as u32,
+            (logical_size.y * pixels_per_point).round().max(1.0) as u32,
+        );
 
         if cfg!(target_os = "android") {
             log::trace!(
