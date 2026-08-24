@@ -608,14 +608,29 @@ impl EguiMapState {
     }
 
     fn process_events(&mut self, map: &mut Map, events: &[Event], offset: [f32; 2]) {
+        // egui delivers, for the same fingers, both the raw Touch stream and a synthesized
+        // pointer stream so that ordinary widgets work under touch. Galileo handles both, so
+        // exactly one of them has to be muted or every gesture is applied twice.
+        //
+        // Android mutes the pointer stream outright and drives everything from touch. Elsewhere
+        // (notably wasm in a WebView) galileo's touch tap synthesis is unreliable, so the split is
+        // by contact count instead: the pointer stream owns single-finger tap and drag, and the
+        // touch stream owns multi-finger gestures. Touch start/end always flow through, otherwise
+        // the contact count could never reach two.
+        let android = cfg!(target_os = "android");
         let contains_touch = events
             .iter()
             .any(|event| matches!(event, Event::Touch { .. }));
-        let suppress_synthesized_pointer = cfg!(target_os = "android")
-            && (contains_touch || self.event_processor.has_active_touches());
         let mut pending_touch_moves = Vec::new();
 
         for event in events {
+            let multitouch = self.event_processor.active_touch_count() >= 2;
+            let suppress_synthesized_pointer = if android {
+                contains_touch || self.event_processor.has_active_touches()
+            } else {
+                multitouch
+            };
+
             if let Event::Touch {
                 id,
                 phase: egui::TouchPhase::Move,
@@ -623,6 +638,10 @@ impl EguiMapState {
                 ..
             } = event
             {
+                if !android && !multitouch {
+                    continue;
+                }
+
                 pending_touch_moves.push(TouchEvent {
                     touch_id: id.0,
                     position: Self::local_pointer_position(*pos, offset),
@@ -660,6 +679,30 @@ impl EguiMapState {
         if !pending_touch_moves.is_empty() {
             self.event_processor
                 .handle(RawUserEvent::TouchMoveBatch(pending_touch_moves), map);
+        }
+
+        if log::log_enabled!(log::Level::Debug) && !events.is_empty() {
+            let summary = events
+                .iter()
+                .map(|event| match event {
+                    Event::Touch { id, phase, .. } => format!("touch{}:{phase:?}", id.0),
+                    Event::PointerMoved(_) => "ptrmove".to_owned(),
+                    Event::PointerButton { pressed, .. } => {
+                        format!("ptrbtn:{}", if *pressed { "down" } else { "up" })
+                    }
+                    Event::MouseWheel { .. } => "wheel".to_owned(),
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let view = map.view();
+            log::debug!(
+                "input frame: contacts={} android={android} events=[{summary}] resolution={:.3} size={}x{}",
+                self.event_processor.active_touch_count(),
+                view.resolution(),
+                view.size().width(),
+                view.size().height()
+            );
         }
     }
 

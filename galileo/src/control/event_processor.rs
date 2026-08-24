@@ -86,6 +86,11 @@ impl EventProcessor {
         !self.touches.is_empty()
     }
 
+    /// Number of direct-touch contacts currently tracked.
+    pub fn active_touch_count(&self) -> usize {
+        self.touches.len()
+    }
+
     /// Handles the event.
     pub fn handle(&mut self, event: RawUserEvent, map: &mut Map) {
         if let Some(user_events) = self.process(event) {
