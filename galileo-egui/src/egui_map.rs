@@ -1,5 +1,6 @@
 //! Galileo map widget for EGUI framework. See [`EguiMap`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -160,6 +161,8 @@ pub struct EguiMapState {
     last_physical_size: Option<[u32; 2]>,
     pending_physical_size: Option<[u32; 2]>,
     pending_size_streak: u8,
+    touch_gesture_multitouch: bool,
+    touch_positions: HashMap<u64, Point2>,
 }
 
 const MIN_USABLE_PHYSICAL_SIZE: u32 = 2;
@@ -263,6 +266,8 @@ impl EguiMapState {
             last_physical_size: None,
             pending_physical_size: None,
             pending_size_streak: 0,
+            touch_gesture_multitouch: false,
+            touch_positions: HashMap::new(),
         }
     }
 
@@ -298,10 +303,8 @@ impl EguiMapState {
             );
         }
 
-        // A hidden or collapsed host (tab switch, detached panel) reports a zero logical size.
-        // Never propagate that into the map: MapView::map_to_screen_center_transform returns None
-        // for a zero-sized view, so the map would render blank until something resized it again.
-        let size_usable = physical_w >= MIN_USABLE_PHYSICAL_SIZE && physical_h >= MIN_USABLE_PHYSICAL_SIZE;
+        let size_usable =
+            physical_w >= MIN_USABLE_PHYSICAL_SIZE && physical_h >= MIN_USABLE_PHYSICAL_SIZE;
 
         // Android resizes every frame, so we need to check if the size has changed
         // This is probably a quick fix and need thorough testing to find out the root cause
@@ -339,7 +342,8 @@ impl EguiMapState {
         } else {
             let renderer_size = self.renderer.size();
 
-            renderer_size.width() as u32 != physical_w || renderer_size.height() as u32 != physical_h
+            renderer_size.width() as u32 != physical_w
+                || renderer_size.height() as u32 != physical_h
         };
 
         // Fix desktop (win) beep problem with keyboard focus
@@ -608,23 +612,57 @@ impl EguiMapState {
     }
 
     fn process_events(&mut self, map: &mut Map, events: &[Event], offset: [f32; 2]) {
-        // egui delivers, for the same fingers, both the raw Touch stream and a synthesized
-        // pointer stream so that ordinary widgets work under touch. Galileo handles both, so
-        // exactly one of them has to be muted or every gesture is applied twice.
-        //
-        // Android mutes the pointer stream outright and drives everything from touch. Elsewhere
-        // (notably wasm in a WebView) galileo's touch tap synthesis is unreliable, so the split is
-        // by contact count instead: the pointer stream owns single-finger tap and drag, and the
-        // touch stream owns multi-finger gestures. Touch start/end always flow through, otherwise
-        // the contact count could never reach two.
         let android = cfg!(target_os = "android");
         let contains_touch = events
             .iter()
             .any(|event| matches!(event, Event::Touch { .. }));
+
+        let starting_touches = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::Touch {
+                        phase: egui::TouchPhase::Start,
+                        ..
+                    }
+                )
+            })
+            .count();
+
+        if self.event_processor.active_touch_count() + starting_touches >= 2
+            && !self.touch_gesture_multitouch
+        {
+            self.touch_gesture_multitouch = true;
+            self.event_processor.cancel_pointer_input();
+
+            let tracked: Vec<TouchEvent> = self
+                .touch_positions
+                .iter()
+                .map(|(touch_id, position)| TouchEvent {
+                    touch_id: *touch_id,
+                    position: *position,
+                })
+                .collect();
+            self.event_processor.sync_touch_positions(&tracked);
+        }
+        let multitouch = self.touch_gesture_multitouch;
+
         let mut pending_touch_moves = Vec::new();
 
         for event in events {
-            let multitouch = self.event_processor.active_touch_count() >= 2;
+            if let Event::Touch { id, phase, pos, .. } = event {
+                match phase {
+                    egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                        self.touch_positions.remove(&id.0);
+                    }
+                    _ => {
+                        self.touch_positions
+                            .insert(id.0, Self::local_pointer_position(*pos, offset));
+                    }
+                }
+            }
+
             let suppress_synthesized_pointer = if android {
                 contains_touch || self.event_processor.has_active_touches()
             } else {
@@ -681,6 +719,11 @@ impl EguiMapState {
                 .handle(RawUserEvent::TouchMoveBatch(pending_touch_moves), map);
         }
 
+        if !self.event_processor.has_active_touches() {
+            self.touch_gesture_multitouch = false;
+            self.touch_positions.clear();
+        }
+
         if log::log_enabled!(log::Level::Debug) && !events.is_empty() {
             let summary = events
                 .iter()
@@ -697,8 +740,9 @@ impl EguiMapState {
                 .join(" ");
             let view = map.view();
             log::debug!(
-                "input frame: contacts={} android={android} events=[{summary}] resolution={:.3} size={}x{}",
+                "input frame: contacts={} gesture_multitouch={multitouch} pointer_down={} android={android} events=[{summary}] resolution={:.3} size={}x{}",
                 self.event_processor.active_touch_count(),
+                self.event_processor.is_pointer_down(),
                 view.resolution(),
                 view.size().width(),
                 view.size().height()

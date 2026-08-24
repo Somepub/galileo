@@ -21,6 +21,10 @@ pub use provider::{RasterTileLoader, RestTileLoader};
 mod builder;
 pub use builder::RasterTileLayerBuilder;
 
+#[cfg(target_arch = "wasm32")]
+const FALLBACK_LEVELS: u32 = 1;
+
+#[cfg(not(target_arch = "wasm32"))]
 const FALLBACK_LEVELS: u32 = 3;
 
 /// Raster tile layers load prerendered tile sets using [tile loader](RasterTileLoader) and render them to the map.

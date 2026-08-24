@@ -11,6 +11,10 @@ use crate::TileSchema;
 use crate::render::PackedBundle;
 use crate::tile_schema::WrappingTileIndex;
 
+#[cfg(target_arch = "wasm32")]
+const DEFAULT_FADE_IN_DURATION: Duration = Duration::from_millis(0);
+
+#[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_FADE_IN_DURATION: Duration = Duration::from_millis(300);
 
 #[derive(Clone)]
@@ -125,6 +129,7 @@ where
 
         let mut new_displayed = OrderedHashMap::new();
         let mut selected = Vec::with_capacity(displayed_tiles.len());
+        let mut selected_keys = HashSet::default();
 
         for subst_bbox in &to_substitute {
             for key in displayed_tiles.keys() {
@@ -132,20 +137,20 @@ where
                     continue;
                 };
 
-                if displayed_bbox.intersects(*subst_bbox) {
+                if displayed_bbox.intersects(*subst_bbox) && selected_keys.insert(*key) {
                     selected.push(*key);
                 }
             }
+        }
 
-            for key in &selected {
-                let Some(tile) = displayed_tiles.remove(key) else {
-                    continue;
-                };
+        selected.sort_by_key(|key| key.0.z);
 
-                new_displayed.insert(*key, tile);
-            }
+        for key in &selected {
+            let Some(tile) = displayed_tiles.remove(key) else {
+                continue;
+            };
 
-            selected.clear();
+            new_displayed.insert(*key, tile);
         }
 
         for tile in needed_tiles {

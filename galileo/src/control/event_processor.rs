@@ -91,6 +91,36 @@ impl EventProcessor {
         self.touches.len()
     }
 
+    /// Moves tracked touch contacts to the given positions without emitting user events.
+    ///
+    /// Input adapters call this when they resume forwarding touch moves after a gap, so that
+    /// gesture math starts from where the contacts actually are rather than from where they were
+    /// last seen.
+    pub fn sync_touch_positions(&mut self, positions: &[TouchEvent]) {
+        for moved in positions {
+            if let Some(touch) = self
+                .touches
+                .iter_mut()
+                .find(|tracked| tracked.id == moved.touch_id)
+            {
+                touch.start_position = moved.position;
+                touch.prev_position = moved.position;
+            }
+        }
+    }
+
+    /// Drops any held pointer button and in-progress pointer drag without emitting user events.
+    ///
+    /// Input adapters call this when the pointer stream they forward is taken over by another
+    /// stream mid-gesture, so a press whose release will never arrive cannot stay held.
+    pub fn cancel_pointer_input(&mut self) {
+        self.buttons_state.left = MouseButtonState::Released;
+        self.buttons_state.middle = MouseButtonState::Released;
+        self.buttons_state.right = MouseButtonState::Released;
+        self.drag_target = None;
+        self.pointer_pressed_position = self.pointer_position;
+    }
+
     /// Handles the event.
     pub fn handle(&mut self, event: RawUserEvent, map: &mut Map) {
         if let Some(user_events) = self.process(event) {

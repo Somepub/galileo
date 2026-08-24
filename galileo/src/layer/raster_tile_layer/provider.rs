@@ -20,10 +20,10 @@ const IMAGE_CACHE_SIZE: usize = 5000;
 const TILE_LOADING_RETRY_AFTER: Duration = Duration::from_secs(8);
 const TILE_ERROR_RETRY_AFTER: Duration = Duration::from_secs(2);
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
 const MAX_TILE_PACKS_PER_FRAME: usize = 3;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 const MAX_TILE_PACKS_PER_FRAME: usize = 8;
 
 /// Provider of tlies for a [`RusterTileLayer`](super::RasterTileLayer).
