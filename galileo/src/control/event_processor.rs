@@ -29,6 +29,7 @@ pub struct EventProcessor {
     pointer_pressed_position: Point2,
     touches: Vec<TouchInfo>,
     touch_gesture_was_multitouch: bool,
+    pinch_anchor_touch: Option<TouchId>,
 
     buttons_state: MouseButtonsState,
 
@@ -46,6 +47,7 @@ impl Default for EventProcessor {
             pointer_pressed_position: Default::default(),
             touches: Vec::new(),
             touch_gesture_was_multitouch: false,
+            pinch_anchor_touch: None,
             buttons_state: Default::default(),
             last_pressed_time: SystemTime::UNIX_EPOCH,
             last_click_time: SystemTime::UNIX_EPOCH,
@@ -258,6 +260,9 @@ impl EventProcessor {
 
                 if self.touches.len() > 1 {
                     self.touch_gesture_was_multitouch = true;
+                    if self.touches.len() == 2 {
+                        self.pinch_anchor_touch = None;
+                    }
                     self.drag_target = None;
                 }
 
@@ -284,6 +289,9 @@ impl EventProcessor {
                     .unwrap_or(false);
 
                 self.touches.retain(|tracked| tracked.id != touch.touch_id);
+                if self.touches.len() < 2 {
+                    self.pinch_anchor_touch = None;
+                }
 
                 if self.drag_target.is_some() && self.touches.is_empty() {
                     self.drag_target = None;
@@ -382,7 +390,24 @@ impl EventProcessor {
                         } else {
                             (1, 0)
                         };
-                        let anchor = if movement[stationary] <= movement[moving] * 0.35 {
+                        let anchor = if let Some(anchor_id) = self.pinch_anchor_touch {
+                            self.touches
+                                .iter()
+                                .find(|touch| touch.id == anchor_id)
+                                .map(|touch| touch.prev_position)
+                                .unwrap_or_else(|| {
+                                    self.pinch_anchor_touch = None;
+                                    midpoint(current_positions[0], current_positions[1])
+                                })
+                        } else if moves.len() == 1 {
+                            let anchor_index = self
+                                .touches
+                                .iter()
+                                .position(|touch| touch.id != moves[0].touch_id)
+                                .unwrap_or(stationary);
+                            self.pinch_anchor_touch = Some(self.touches[anchor_index].id);
+                            current_positions[anchor_index]
+                        } else if movement[stationary] <= movement[moving] * 0.35 {
                             current_positions[stationary]
                         } else {
                             midpoint(current_positions[0], current_positions[1])
@@ -545,6 +570,35 @@ mod tests {
             .unwrap();
 
         assert_pinch(&events, 80.0 / 120.0, 20.0);
+    }
+
+    #[test]
+    fn unbatched_browser_pinch_keeps_the_same_anchor_touch() {
+        let mut processor = EventProcessor::default();
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 1,
+            position: Point2::new(20.0, 30.0),
+        }));
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 2,
+            position: Point2::new(100.0, 30.0),
+        }));
+
+        let second_finger = processor
+            .process(RawUserEvent::TouchMove(TouchEvent {
+                touch_id: 2,
+                position: Point2::new(140.0, 30.0),
+            }))
+            .unwrap();
+        assert_pinch(&second_finger, 80.0 / 120.0, 20.0);
+
+        let first_finger = processor
+            .process(RawUserEvent::TouchMove(TouchEvent {
+                touch_id: 1,
+                position: Point2::new(25.0, 30.0),
+            }))
+            .unwrap();
+        assert_pinch(&first_finger, 120.0 / 115.0, 25.0);
     }
 
     #[test]
