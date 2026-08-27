@@ -612,7 +612,7 @@ impl EguiMapState {
     }
 
     fn process_events(&mut self, map: &mut Map, events: &[Event], offset: [f32; 2]) {
-        let android = cfg!(target_os = "android");
+        let touch_input = cfg!(target_arch = "wasm32") || cfg!(target_os = "android");
         let contains_touch = events
             .iter()
             .any(|event| matches!(event, Event::Touch { .. }));
@@ -630,9 +630,15 @@ impl EguiMapState {
             })
             .count();
 
-        if self.event_processor.active_touch_count() + starting_touches >= 2
-            && !self.touch_gesture_multitouch
-        {
+        if starting_touches > 0 {
+            self.event_processor.cancel_pointer_input();
+        }
+
+        let transitioning_to_multitouch =
+            self.event_processor.active_touch_count() + starting_touches >= 2
+                && !self.touch_gesture_multitouch;
+
+        if transitioning_to_multitouch {
             self.touch_gesture_multitouch = true;
             self.event_processor.cancel_pointer_input();
 
@@ -663,11 +669,14 @@ impl EguiMapState {
                 }
             }
 
-            let suppress_synthesized_pointer = if android {
-                contains_touch || self.event_processor.has_active_touches()
-            } else {
-                multitouch
-            };
+            // Browsers (including Android WebView) may emit a synthesized
+            // pointer move one frame after a touch starts. Forwarding that
+            // move alongside Galileo's touch stream causes a one-finger drag
+            // to be applied again when the second finger lands. While any
+            // direct touch is active, touch events are authoritative on every
+            // platform; pointer events are only for mouse input.
+            let suppress_synthesized_pointer =
+                contains_touch || self.event_processor.has_active_touches() || multitouch;
 
             if let Event::Touch {
                 id,
@@ -676,7 +685,7 @@ impl EguiMapState {
                 ..
             } = event
             {
-                if !android && !multitouch {
+                if !touch_input && !multitouch {
                     continue;
                 }
 
@@ -691,7 +700,16 @@ impl EguiMapState {
                 continue;
             }
 
-            if !pending_touch_moves.is_empty() {
+            let registers_second_touch = transitioning_to_multitouch
+                && matches!(
+                    event,
+                    Event::Touch {
+                        phase: egui::TouchPhase::Start,
+                        ..
+                    }
+                );
+
+            if !pending_touch_moves.is_empty() && !registers_second_touch {
                 self.event_processor.handle(
                     RawUserEvent::TouchMoveBatch(std::mem::take(&mut pending_touch_moves)),
                     map,
@@ -740,7 +758,7 @@ impl EguiMapState {
                 .join(" ");
             let view = map.view();
             log::debug!(
-                "input frame: contacts={} gesture_multitouch={multitouch} pointer_down={} android={android} events=[{summary}] resolution={:.3} size={}x{}",
+                "input frame: contacts={} gesture_multitouch={multitouch} pointer_down={} events=[{summary}] resolution={:.3} size={}x{}",
                 self.event_processor.active_touch_count(),
                 self.event_processor.is_pointer_down(),
                 view.resolution(),

@@ -7,13 +7,16 @@ use crate::control::{
 };
 use crate::map::Map;
 
-const DRAG_THRESHOLD: f64 = 3.0;
+const MOUSE_DRAG_THRESHOLD: f64 = 3.0;
+const TOUCH_SLOP: f64 = 10.0;
 const MIN_PINCH_DISTANCE: f64 = 1.0;
 const CLICK_TIMEOUT: web_time::Duration = web_time::Duration::from_millis(200);
+const TOUCH_TAP_TIMEOUT: web_time::Duration = web_time::Duration::from_millis(450);
 const DBL_CLICK_TIMEOUT: web_time::Duration = web_time::Duration::from_millis(500);
 
 struct TouchInfo {
     id: TouchId,
+    press_position: Point2,
     start_position: Point2,
     start_time: SystemTime,
     prev_position: Point2,
@@ -30,6 +33,8 @@ pub struct EventProcessor {
     touches: Vec<TouchInfo>,
     touch_gesture_was_multitouch: bool,
     pinch_anchor_touch: Option<TouchId>,
+    pinch_needs_baseline: bool,
+    single_touch_needs_baseline: bool,
 
     buttons_state: MouseButtonsState,
 
@@ -48,6 +53,8 @@ impl Default for EventProcessor {
             touches: Vec::new(),
             touch_gesture_was_multitouch: false,
             pinch_anchor_touch: None,
+            pinch_needs_baseline: false,
+            single_touch_needs_baseline: false,
             buttons_state: Default::default(),
             last_pressed_time: SystemTime::UNIX_EPOCH,
             last_click_time: SystemTime::UNIX_EPOCH,
@@ -186,7 +193,7 @@ impl EventProcessor {
                 let stayed_within_click_distance = self
                     .pointer_position
                     .taxicab_distance(&self.pointer_pressed_position)
-                    <= DRAG_THRESHOLD;
+                    <= MOUSE_DRAG_THRESHOLD;
 
                 if stayed_within_click_distance
                     && (now.duration_since(self.last_pressed_time)).unwrap_or_default()
@@ -218,7 +225,7 @@ impl EventProcessor {
                     let mut is_dragging = self.drag_target.is_some();
                     if self.drag_target.is_none()
                         && position.taxicab_distance(&self.pointer_pressed_position)
-                            > DRAG_THRESHOLD
+                            > MOUSE_DRAG_THRESHOLD
                     {
                         events.push(UserEvent::DragStarted(
                             button,
@@ -243,6 +250,7 @@ impl EventProcessor {
                 Some(vec![UserEvent::Scroll(delta, self.get_mouse_event())])
             }
             RawUserEvent::TouchStart(touch) => {
+                self.cancel_pointer_input();
                 for i in 0..self.touches.len() {
                     if self.touches[i].id == touch.touch_id {
                         // This should never happen, but in case it does, we don't wont a touch to be stuck here forever
@@ -253,15 +261,20 @@ impl EventProcessor {
 
                 self.touches.push(TouchInfo {
                     id: touch.touch_id,
+                    press_position: touch.position,
                     start_position: touch.position,
                     start_time: now,
                     prev_position: touch.position,
                 });
 
-                if self.touches.len() > 1 {
+                if self.touches.len() == 1 {
+                    self.single_touch_needs_baseline = true;
+                } else {
+                    self.single_touch_needs_baseline = false;
                     self.touch_gesture_was_multitouch = true;
                     if self.touches.len() == 2 {
                         self.pinch_anchor_touch = None;
+                        self.pinch_needs_baseline = true;
                     }
                     self.drag_target = None;
                 }
@@ -273,24 +286,24 @@ impl EventProcessor {
             RawUserEvent::TouchEnd(touch) => {
                 let mut events = vec![];
                 let was_only_touch = self.touches.len() == 1;
-                let tap = self
+                let tap_position = self
                     .touches
                     .iter()
                     .find(|tracked| tracked.id == touch.touch_id)
-                    .map(|tracked| {
-                        was_only_touch
+                    .and_then(|tracked| {
+                        (was_only_touch
                             && !self.touch_gesture_was_multitouch
                             && self.drag_target.is_none()
-                            && touch.position.taxicab_distance(&tracked.start_position)
-                                <= DRAG_THRESHOLD
+                            && (touch.position - tracked.start_position).magnitude() <= TOUCH_SLOP
                             && now.duration_since(tracked.start_time).unwrap_or_default()
-                                < CLICK_TIMEOUT
-                    })
-                    .unwrap_or(false);
+                                < TOUCH_TAP_TIMEOUT)
+                            .then_some(tracked.press_position)
+                    });
 
                 self.touches.retain(|tracked| tracked.id != touch.touch_id);
                 if self.touches.len() < 2 {
                     self.pinch_anchor_touch = None;
+                    self.pinch_needs_baseline = false;
                 }
 
                 if self.drag_target.is_some() && self.touches.is_empty() {
@@ -300,23 +313,24 @@ impl EventProcessor {
                         self.get_mouse_event_pos(touch.position),
                     ));
                 }
-                if tap {
+                if let Some(tap_position) = tap_position {
                     events.push(UserEvent::Click(
                         MouseButton::Left,
-                        self.get_mouse_event_pos(touch.position),
+                        self.get_mouse_event_pos(tap_position),
                     ));
                     if now.duration_since(self.last_click_time).unwrap_or_default()
                         < DBL_CLICK_TIMEOUT
                     {
                         events.push(UserEvent::DoubleClick(
                             MouseButton::Left,
-                            self.get_mouse_event_pos(touch.position),
+                            self.get_mouse_event_pos(tap_position),
                         ));
                     }
                     self.last_click_time = now;
                 }
                 if self.touches.is_empty() {
                     self.touch_gesture_was_multitouch = false;
+                    self.single_touch_needs_baseline = false;
                 }
 
                 Some(events)
@@ -337,9 +351,15 @@ impl EventProcessor {
                 .rev()
                 .find(|event| event.touch_id == touch_info.id)?
                 .position;
+            if self.single_touch_needs_baseline {
+                self.single_touch_needs_baseline = false;
+                self.touches[0].start_position = position;
+                self.touches[0].prev_position = position;
+                return Some(events);
+            }
             let mut is_dragging = self.drag_target.is_some();
             if self.drag_target.is_none()
-                && position.taxicab_distance(&touch_info.start_position) > DRAG_THRESHOLD
+                && (position - touch_info.start_position).magnitude() > TOUCH_SLOP
             {
                 events.push(UserEvent::DragStarted(
                     MouseButton::Other,
@@ -369,6 +389,11 @@ impl EventProcessor {
                 {
                     touch.prev_position = movement.position;
                 }
+            }
+
+            if self.pinch_needs_baseline {
+                self.pinch_needs_baseline = false;
+                return Some(events);
             }
 
             if self.touches.len() == 2 {
@@ -505,6 +530,17 @@ mod tests {
             position: Point2::new(10.0, 0.0),
         }));
 
+        processor.process(RawUserEvent::TouchMoveBatch(vec![
+            TouchEvent {
+                touch_id: 1,
+                position: Point2::new(0.0, 0.0),
+            },
+            TouchEvent {
+                touch_id: 2,
+                position: Point2::new(10.0, 0.0),
+            },
+        ]));
+
         let events = processor
             .process(RawUserEvent::TouchMoveBatch(vec![
                 TouchEvent {
@@ -534,6 +570,17 @@ mod tests {
             position: Point2::new(10.0, 0.0),
         }));
 
+        processor.process(RawUserEvent::TouchMoveBatch(vec![
+            TouchEvent {
+                touch_id: 1,
+                position: Point2::new(0.0, 0.0),
+            },
+            TouchEvent {
+                touch_id: 2,
+                position: Point2::new(10.0, 0.0),
+            },
+        ]));
+
         let events = processor
             .process(RawUserEvent::TouchMoveBatch(vec![
                 TouchEvent {
@@ -562,6 +609,11 @@ mod tests {
             position: Point2::new(100.0, 30.0),
         }));
 
+        processor.process(RawUserEvent::TouchMove(TouchEvent {
+            touch_id: 2,
+            position: Point2::new(100.0, 30.0),
+        }));
+
         let events = processor
             .process(RawUserEvent::TouchMoveBatch(vec![TouchEvent {
                 touch_id: 2,
@@ -580,6 +632,11 @@ mod tests {
             position: Point2::new(20.0, 30.0),
         }));
         processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 2,
+            position: Point2::new(100.0, 30.0),
+        }));
+
+        processor.process(RawUserEvent::TouchMove(TouchEvent {
             touch_id: 2,
             position: Point2::new(100.0, 30.0),
         }));
@@ -641,6 +698,136 @@ mod tests {
             !pinch_release
                 .iter()
                 .any(|event| matches!(event, UserEvent::Click(..)))
+        );
+    }
+
+    #[test]
+    fn touch_jitter_does_not_pan_and_clicks_at_press_position() {
+        let mut processor = EventProcessor::default();
+        let press = Point2::new(40.0, 60.0);
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 1,
+            position: press,
+        }));
+
+        let movement = processor
+            .process(RawUserEvent::TouchMove(TouchEvent {
+                touch_id: 1,
+                position: Point2::new(46.0, 65.0),
+            }))
+            .unwrap();
+        assert!(movement.is_empty());
+
+        let release = processor
+            .process(RawUserEvent::TouchEnd(TouchEvent {
+                touch_id: 1,
+                position: Point2::new(46.0, 65.0),
+            }))
+            .unwrap();
+        let click = release
+            .iter()
+            .find_map(|event| match event {
+                UserEvent::Click(_, click) => Some(click),
+                _ => None,
+            })
+            .expect("touch jitter should remain a tap");
+        assert_eq!(click.screen_pointer_position, press);
+    }
+
+    #[test]
+    fn touch_crossing_slop_becomes_drag_and_not_click() {
+        let mut processor = EventProcessor::default();
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 1,
+            position: Point2::new(10.0, 10.0),
+        }));
+        processor.process(RawUserEvent::TouchMove(TouchEvent {
+            touch_id: 1,
+            position: Point2::new(10.0, 10.0),
+        }));
+
+        let movement = processor
+            .process(RawUserEvent::TouchMove(TouchEvent {
+                touch_id: 1,
+                position: Point2::new(21.0, 10.0),
+            }))
+            .unwrap();
+        assert!(
+            movement
+                .iter()
+                .any(|event| matches!(event, UserEvent::DragStarted(..)))
+        );
+
+        let release = processor
+            .process(RawUserEvent::TouchEnd(TouchEvent {
+                touch_id: 1,
+                position: Point2::new(21.0, 10.0),
+            }))
+            .unwrap();
+        assert!(
+            !release
+                .iter()
+                .any(|event| matches!(event, UserEvent::Click(..)))
+        );
+    }
+
+    #[test]
+    fn first_web_touch_move_only_establishes_baseline() {
+        let mut processor = EventProcessor::default();
+        let press = Point2::new(10.0, 10.0);
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 1,
+            position: press,
+        }));
+
+        let baseline = processor
+            .process(RawUserEvent::TouchMove(TouchEvent {
+                touch_id: 1,
+                position: Point2::new(30.0, 10.0),
+            }))
+            .unwrap();
+        assert!(baseline.is_empty());
+
+        let release = processor
+            .process(RawUserEvent::TouchEnd(TouchEvent {
+                touch_id: 1,
+                position: Point2::new(30.0, 10.0),
+            }))
+            .unwrap();
+        let click = release
+            .iter()
+            .find_map(|event| match event {
+                UserEvent::Click(_, click) => Some(click),
+                _ => None,
+            })
+            .expect("the initial WebView movement must remain a tap");
+        assert_eq!(click.screen_pointer_position, press);
+    }
+
+    #[test]
+    fn direct_touch_cancels_synthesized_pointer_drag_state() {
+        let mut processor = EventProcessor::default();
+        processor.process(RawUserEvent::PointerMoved(Point2::new(10.0, 10.0)));
+        processor.process(RawUserEvent::ButtonPressed(MouseButton::Left));
+        assert!(processor.is_pointer_down());
+
+        processor.process(RawUserEvent::TouchStart(TouchEvent {
+            touch_id: 1,
+            position: Point2::new(10.0, 10.0),
+        }));
+        assert!(!processor.is_pointer_down());
+
+        processor.process(RawUserEvent::TouchEnd(TouchEvent {
+            touch_id: 1,
+            position: Point2::new(10.0, 10.0),
+        }));
+        let delayed_pointer_move = processor
+            .process(RawUserEvent::PointerMoved(Point2::new(40.0, 10.0)))
+            .unwrap();
+        assert!(
+            !delayed_pointer_move
+                .iter()
+                .any(|event| matches!(event, UserEvent::DragStarted(..) | UserEvent::Drag(..)))
         );
     }
 
