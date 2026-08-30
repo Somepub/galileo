@@ -457,11 +457,6 @@ impl EguiMapState {
                 });
         }
 
-        if self.map_ready {
-            let map = map_handle.read();
-            map.load_layers();
-        }
-
         if self.requires_redraw.swap(false, Ordering::Relaxed) {
             let map = map_handle.read();
             if map.view().size().is_zero() {

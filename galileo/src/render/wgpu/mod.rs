@@ -552,13 +552,15 @@ impl WgpuRenderer {
         };
 
         let render_target_size = renderer_targets.render_target.size();
+        if render_target_size.width() == 0 || render_target_size.height() == 0 {
+            return Err(SurfaceStatus::Lost);
+        }
 
         const RGBA_BYTES_PER_PIXEL: u32 = 4;
         let bytes_per_row = render_target_size.width() * RGBA_BYTES_PER_PIXEL;
-        let bytes_per_row_aligned = match bytes_per_row / COPY_BYTES_PER_ROW_ALIGNMENT {
-            0 => bytes_per_row,
-            v => (v + 1) * COPY_BYTES_PER_ROW_ALIGNMENT,
-        };
+        let bytes_per_row_aligned = bytes_per_row
+            .div_ceil(COPY_BYTES_PER_ROW_ALIGNMENT)
+            .saturating_mul(COPY_BYTES_PER_ROW_ALIGNMENT);
 
         let buffer_size = (bytes_per_row_aligned * render_target_size.height()) as BufferAddress;
         let buffer_desc = BufferDescriptor {
@@ -611,6 +613,7 @@ impl WgpuRenderer {
             timeout: Some(web_time::Duration::from_secs(60)),
         }) {
             log::error!("polling device failed: {err:?}");
+            return Err(SurfaceStatus::Lost);
         }
 
         match rx.receive().await {
@@ -627,7 +630,15 @@ impl WgpuRenderer {
             }
         }
 
-        let data = buffer_slice.get_mapped_range();
+        let data = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            buffer_slice.get_mapped_range()
+        })) {
+            Ok(data) => data,
+            Err(_) => {
+                log::warn!("GPU readback buffer became invalid while reading");
+                return Err(SurfaceStatus::Lost);
+            }
+        };
         let mut pixels = vec![
             0u8;
             (render_target_size.width() * render_target_size.height() * RGBA_BYTES_PER_PIXEL)
@@ -644,6 +655,9 @@ impl WgpuRenderer {
             pixels[first_byte_index_pix..last_byte_index_pix]
                 .copy_from_slice(&data[first_byte_index_buf..last_byte_index_buf]);
         }
+
+        drop(data);
+        buffer.unmap();
 
         Ok(pixels)
     }

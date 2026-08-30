@@ -102,5 +102,5 @@ wasm-bindgen-derive = "0.2"
 wasm-bindgen-futures = "0.4"
 web-time = "1"
 web-sys = "0.3"
-wgpu = { version = "29.0.0", default-features = false, features = ["metal", "wgsl", "webgl", "vulkan", "gles"] }
+wgpu = { version = "29.0.0", default-features = false, features = ["metal", "wgsl", "webgl", "vulkan", "gles", "dx12"] }
 winit = { version = "0.30", default-features = false }

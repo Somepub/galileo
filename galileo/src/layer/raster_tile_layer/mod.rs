@@ -151,7 +151,12 @@ impl RasterTileLayer {
         tiles: Arc<TilesContainer<(), RasterTileProvider>>,
         messenger: Option<Arc<dyn Messenger>>,
     ) {
+        if !tiles.tile_provider.try_start_load() {
+            return;
+        }
+
         if tiles.tile_provider.set_loading(index) {
+            tiles.tile_provider.finish_load();
             // Already loading
             return;
         }
@@ -175,6 +180,8 @@ impl RasterTileLayer {
                 }
             }
         }
+
+        tiles.tile_provider.finish_load();
     }
 
     /// Preload tiles for the given `view`.
