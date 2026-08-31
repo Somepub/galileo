@@ -14,6 +14,7 @@ use galileo::control::{
 use galileo::galileo_types::cartesian::{Point2, Size};
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::layer::attribution::Attribution;
+use galileo::layer::raster_tile_layer::RasterTileLayer;
 use galileo::render::WgpuRenderer;
 use galileo::{Map, MapReadGuard, MapWriteGuard, Messenger, SharedMap};
 
@@ -163,6 +164,26 @@ pub struct EguiMapState {
     pending_size_streak: u8,
     touch_gesture_multitouch: bool,
     touch_positions: HashMap<u64, Point2>,
+}
+
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EguiMapMemoryStats {
+    pub layer_count: usize,
+    pub raster_layers: usize,
+    pub tile_states: usize,
+    pub tile_state_capacity: u64,
+    pub tile_images: usize,
+    pub decoded_image_bytes: u64,
+    pub decoded_image_capacity_bytes: u64,
+    pub active_tile_loads: usize,
+    pub displayed_tiles: usize,
+    pub gpu_texture_entries: usize,
+    pub gpu_live_texture_entries: usize,
+    pub gpu_render_target_bytes: u64,
+    pub gpu_image_bytes: u64,
+    pub gpu_packed_bundles: usize,
+    pub gpu_packed_buffer_bytes: u64,
 }
 
 const MIN_USABLE_PHYSICAL_SIZE: u32 = 2;
@@ -541,6 +562,36 @@ impl EguiMapState {
     /// Returns a mutable reference to the Galileo renderer.
     pub fn renderer_mut(&mut self) -> &mut WgpuRenderer {
         &mut self.renderer
+    }
+
+    #[allow(missing_docs)]
+    pub fn memory_stats(&self) -> EguiMapMemoryStats {
+        let map = self.map.read();
+        let mut stats = EguiMapMemoryStats {
+            layer_count: map.layers().len(),
+            ..Default::default()
+        };
+        for layer in map.layers().iter() {
+            if let Some(raster) = layer.as_any().downcast_ref::<RasterTileLayer>() {
+                let tile_stats = raster.stats();
+                stats.raster_layers += 1;
+                stats.tile_states += tile_stats.tile_states;
+                stats.tile_state_capacity += tile_stats.tile_state_capacity;
+                stats.tile_images += tile_stats.image_count;
+                stats.decoded_image_bytes += tile_stats.decoded_image_bytes;
+                stats.decoded_image_capacity_bytes += tile_stats.decoded_image_capacity_bytes;
+                stats.active_tile_loads += tile_stats.active_loads;
+                stats.displayed_tiles += tile_stats.displayed_tiles;
+            }
+        }
+        let renderer = self.renderer.stats();
+        stats.gpu_texture_entries = renderer.texture_entries;
+        stats.gpu_live_texture_entries = renderer.live_texture_entries;
+        stats.gpu_render_target_bytes = renderer.render_target_bytes;
+        stats.gpu_image_bytes = renderer.gpu_image_bytes;
+        stats.gpu_packed_bundles = renderer.packed_bundles;
+        stats.gpu_packed_buffer_bytes = renderer.packed_buffer_bytes;
+        stats
     }
 
     fn resize_map(&mut self, map: &mut Map, logical_size: Vec2, pixels_per_point: f32) {

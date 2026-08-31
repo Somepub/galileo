@@ -18,7 +18,7 @@ use crate::render::render_bundle::world_set::{DashArray, LineParameters};
 #[cfg(feature = "wgpu")]
 mod wgpu;
 #[cfg(feature = "wgpu")]
-pub use wgpu::{HorizonOptions, WgpuRenderer};
+pub use wgpu::{HorizonOptions, WgpuRenderer, WgpuRendererStats};
 
 pub mod point_paint;
 pub mod render_bundle;
