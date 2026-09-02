@@ -166,6 +166,13 @@ impl RasterTileLayer {
 
         match load_result {
             Ok(decoded_image) => {
+                log::trace!(
+                    "Tile decoded z={} x={} y={} bytes={}",
+                    index.z,
+                    index.x,
+                    index.y,
+                    decoded_image.byte_size()
+                );
                 tiles.tile_provider.set_loaded(index, decoded_image);
 
                 if let Some(messenger) = messenger {
@@ -173,7 +180,12 @@ impl RasterTileLayer {
                 }
             }
             Err(err) => {
-                log::debug!("Failed to load tile: {err}");
+                log::trace!(
+                    "Tile load failed z={} x={} y={} error={err}",
+                    index.z,
+                    index.x,
+                    index.y
+                );
                 tiles.tile_provider.set_error(index);
 
                 if let Some(messenger) = messenger {

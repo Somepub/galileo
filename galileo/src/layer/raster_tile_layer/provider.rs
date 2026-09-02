@@ -116,7 +116,25 @@ impl RestTileLoader {
         if let Some(cache) = &self.cache
             && let Some(data) = cache.get(&url)
         {
+            log::trace!(
+                "Tile cache hit z={} x={} y={} bytes={}",
+                index.z,
+                index.x,
+                index.y,
+                data.len()
+            );
             return Ok(data);
+        }
+
+        if self.cache.is_some() {
+            log::trace!("Tile cache miss z={} x={} y={}", index.z, index.x, index.y);
+        } else {
+            log::trace!(
+                "Tile cache disabled; downloading z={} x={} y={}",
+                index.z,
+                index.x,
+                index.y
+            );
         }
 
         if self.offline_mode {
@@ -132,6 +150,14 @@ impl RestTileLoader {
             && let Err(error) = cache.insert(&url, &data)
         {
             log::warn!("Failed to write persistent cache entry: {error:?}");
+        } else if self.cache.is_some() {
+            log::trace!(
+                "Tile cache write z={} x={} y={} bytes={}",
+                index.z,
+                index.x,
+                index.y,
+                data.len()
+            );
         }
 
         Ok(data)
@@ -350,6 +376,8 @@ impl RasterTileProvider {
 
         let packed = canvas.pack_bundle(&bundle);
         tiles.insert(index, TileState::Rendered(packed.into()));
+
+        log::trace!("Tile GPU packed z={} x={} y={}", index.z, index.x, index.y);
 
         true
     }
