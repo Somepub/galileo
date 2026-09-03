@@ -2,7 +2,7 @@ use std::any::Any;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Weak, atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering}};
 use web_time::Duration;
 
 use ahash::HashMap;
@@ -43,7 +43,21 @@ const DEFAULT_BACKGROUND: Color = Color::WHITE;
 const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth24PlusStencil8;
 const TARGET_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
-type TexturesMap = HashMap<u64, (Weak<DecodedImage>, Arc<BindGroup>)>;
+type TexturesMap = HashMap<u64, (Weak<DecodedImage>, Arc<BindGroup>, u64)>;
+
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WgpuRendererStats {
+    pub texture_entries: usize,
+    pub live_texture_entries: usize,
+    pub render_target_bytes: u64,
+    pub gpu_image_bytes: u64,
+    pub packed_bundles: usize,
+    pub packed_buffer_bytes: u64,
+}
+
+static LIVE_PACKED_BUNDLES: AtomicUsize = AtomicUsize::new(0);
+static LIVE_PACKED_BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Render backend that uses `wgpu` crate to render the map.
 pub struct WgpuRenderer {
@@ -552,13 +566,15 @@ impl WgpuRenderer {
         };
 
         let render_target_size = renderer_targets.render_target.size();
+        if render_target_size.width() == 0 || render_target_size.height() == 0 {
+            return Err(SurfaceStatus::Lost);
+        }
 
         const RGBA_BYTES_PER_PIXEL: u32 = 4;
         let bytes_per_row = render_target_size.width() * RGBA_BYTES_PER_PIXEL;
-        let bytes_per_row_aligned = match bytes_per_row / COPY_BYTES_PER_ROW_ALIGNMENT {
-            0 => bytes_per_row,
-            v => (v + 1) * COPY_BYTES_PER_ROW_ALIGNMENT,
-        };
+        let bytes_per_row_aligned = bytes_per_row
+            .div_ceil(COPY_BYTES_PER_ROW_ALIGNMENT)
+            .saturating_mul(COPY_BYTES_PER_ROW_ALIGNMENT);
 
         let buffer_size = (bytes_per_row_aligned * render_target_size.height()) as BufferAddress;
         let buffer_desc = BufferDescriptor {
@@ -611,6 +627,7 @@ impl WgpuRenderer {
             timeout: Some(web_time::Duration::from_secs(60)),
         }) {
             log::error!("polling device failed: {err:?}");
+            return Err(SurfaceStatus::Lost);
         }
 
         match rx.receive().await {
@@ -627,7 +644,15 @@ impl WgpuRenderer {
             }
         }
 
-        let data = buffer_slice.get_mapped_range();
+        let data = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            buffer_slice.get_mapped_range()
+        })) {
+            Ok(data) => data,
+            Err(_) => {
+                log::warn!("GPU readback buffer became invalid while reading");
+                return Err(SurfaceStatus::Lost);
+            }
+        };
         let mut pixels = vec![
             0u8;
             (render_target_size.width() * render_target_size.height() * RGBA_BYTES_PER_PIXEL)
@@ -644,6 +669,9 @@ impl WgpuRenderer {
             pixels[first_byte_index_pix..last_byte_index_pix]
                 .copy_from_slice(&data[first_byte_index_buf..last_byte_index_buf]);
         }
+
+        drop(data);
+        buffer.unmap();
 
         Ok(pixels)
     }
@@ -819,9 +847,42 @@ impl WgpuRenderer {
     ///
     /// A texture is considered unneeded if there are no rereferences left to the underlying image.
     pub fn trim_textures(&self) {
-        self.textures
-            .lock()
-            .retain(|_, (image_ref, _)| image_ref.strong_count() > 0);
+        let mut textures = self.textures.lock();
+        let before = textures.len();
+        textures.retain(|_, (image_ref, _, _)| image_ref.strong_count() > 0);
+        let removed = before.saturating_sub(textures.len());
+        if removed > 0 {
+            log::debug!(
+                "GPU texture cache trimmed removed={} remaining={}",
+                removed,
+                textures.len()
+            );
+        }
+    }
+
+    #[allow(missing_docs)]
+    pub fn stats(&self) -> WgpuRendererStats {
+        let textures = self.textures.lock();
+        let render_target_bytes = self
+            .renderer_targets
+            .as_ref()
+            .map(|targets| {
+                let size = targets.render_target.size();
+                size.width() as u64 * size.height() as u64 * 4
+            })
+            .unwrap_or_default();
+        let gpu_image_bytes = textures.values().map(|(_, _, bytes)| *bytes).sum();
+        WgpuRendererStats {
+            texture_entries: textures.len(),
+            live_texture_entries: textures
+                .values()
+                .filter(|(image, _, _)| image.strong_count() > 0)
+                .count(),
+            render_target_bytes,
+            gpu_image_bytes,
+            packed_bundles: LIVE_PACKED_BUNDLES.load(AtomicOrdering::Relaxed),
+            packed_buffer_bytes: LIVE_PACKED_BUFFER_BYTES.load(AtomicOrdering::Relaxed),
+        }
     }
 
     fn get_or_create_image_texture(&self, image: &Arc<DecodedImage>) -> Arc<BindGroup> {
@@ -829,7 +890,7 @@ impl WgpuRenderer {
         image.hash(&mut hasher);
         let hash = hasher.finish();
 
-        if let Some((_, texture)) = self.textures.lock().get(&hash) {
+        if let Some((_, texture, _)) = self.textures.lock().get(&hash) {
             return texture.clone();
         }
 
@@ -842,7 +903,7 @@ impl WgpuRenderer {
 
         self.textures
             .lock()
-            .insert(hash, (Arc::downgrade(image), texture.clone()));
+            .insert(hash, (Arc::downgrade(image), texture.clone(), image.byte_size() as u64));
 
         texture
     }
@@ -1251,6 +1312,7 @@ struct WgpuPackedBundle {
     image_buffers: Vec<WgpuImage>,
 
     screen_sets: Vec<Arc<Mutex<WgpuScreenSet>>>,
+    resource_bytes: u64,
 }
 
 struct WgpuScreenSet {
@@ -1389,13 +1451,47 @@ impl WgpuPackedBundle {
             })));
         }
 
-        Self {
+        let packed = Self {
             clip_area_buffers,
             map_ref_buffers: poly_buffers,
             image_buffers,
             dot_buffers,
             screen_sets,
+            resource_bytes: 0,
+        };
+        let resource_bytes = packed.resource_bytes();
+        LIVE_PACKED_BUNDLES.fetch_add(1, AtomicOrdering::Relaxed);
+        LIVE_PACKED_BUFFER_BYTES.fetch_add(resource_bytes, AtomicOrdering::Relaxed);
+        let mut packed = packed;
+        packed.resource_bytes = resource_bytes;
+        packed
+    }
+
+    fn resource_bytes(&self) -> u64 {
+        let vertex_bytes = |buffers: &WgpuVertexBuffers| {
+            buffers.vertex.size().saturating_add(buffers.index.size())
+        };
+        let mut bytes = vertex_bytes(&self.map_ref_buffers);
+        if let Some(buffers) = &self.clip_area_buffers {
+            bytes = bytes.saturating_add(vertex_bytes(buffers));
         }
+        if let Some(buffers) = &self.dot_buffers {
+            bytes = bytes.saturating_add(buffers.buffer.size());
+        }
+        bytes = bytes.saturating_add(
+            self.image_buffers
+                .iter()
+                .map(|image| image.vertex_buffer.size())
+                .sum::<u64>(),
+        );
+        for screen_set in &self.screen_sets {
+            let screen_set = screen_set.lock();
+            bytes = bytes.saturating_add(match &screen_set.data {
+                WgpuScreenSetData::Vertex(buffers) => vertex_bytes(buffers),
+                WgpuScreenSetData::Image(image) => image.vertex_buffer.size(),
+            });
+        }
+        bytes
     }
 
     fn write_poly_buffers(
@@ -1432,6 +1528,13 @@ impl WgpuPackedBundle {
 impl PackedBundle for WgpuPackedBundle {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+impl Drop for WgpuPackedBundle {
+    fn drop(&mut self) {
+        LIVE_PACKED_BUNDLES.fetch_sub(1, AtomicOrdering::Relaxed);
+        LIVE_PACKED_BUFFER_BYTES.fetch_sub(self.resource_bytes, AtomicOrdering::Relaxed);
     }
 }
 

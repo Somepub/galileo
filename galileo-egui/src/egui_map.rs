@@ -1,5 +1,6 @@
 //! Galileo map widget for EGUI framework. See [`EguiMap`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,6 +14,7 @@ use galileo::control::{
 use galileo::galileo_types::cartesian::{Point2, Size};
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::layer::attribution::Attribution;
+use galileo::layer::raster_tile_layer::RasterTileLayer;
 use galileo::render::WgpuRenderer;
 use galileo::{Map, MapReadGuard, MapWriteGuard, Messenger, SharedMap};
 
@@ -160,7 +162,31 @@ pub struct EguiMapState {
     last_physical_size: Option<[u32; 2]>,
     pending_physical_size: Option<[u32; 2]>,
     pending_size_streak: u8,
+    touch_gesture_multitouch: bool,
+    touch_positions: HashMap<u64, Point2>,
 }
+
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EguiMapMemoryStats {
+    pub layer_count: usize,
+    pub raster_layers: usize,
+    pub tile_states: usize,
+    pub tile_state_capacity: u64,
+    pub tile_images: usize,
+    pub decoded_image_bytes: u64,
+    pub decoded_image_capacity_bytes: u64,
+    pub active_tile_loads: usize,
+    pub displayed_tiles: usize,
+    pub gpu_texture_entries: usize,
+    pub gpu_live_texture_entries: usize,
+    pub gpu_render_target_bytes: u64,
+    pub gpu_image_bytes: u64,
+    pub gpu_packed_bundles: usize,
+    pub gpu_packed_buffer_bytes: u64,
+}
+
+const MIN_USABLE_PHYSICAL_SIZE: u32 = 2;
 
 impl EguiMapState {
     /// Creates a new instance of the state.
@@ -261,6 +287,8 @@ impl EguiMapState {
             last_physical_size: None,
             pending_physical_size: None,
             pending_size_streak: 0,
+            touch_gesture_multitouch: false,
+            touch_positions: HashMap::new(),
         }
     }
 
@@ -296,9 +324,16 @@ impl EguiMapState {
             );
         }
 
+        let size_usable =
+            physical_w >= MIN_USABLE_PHYSICAL_SIZE && physical_h >= MIN_USABLE_PHYSICAL_SIZE;
+
         // Android resizes every frame, so we need to check if the size has changed
         // This is probably a quick fix and need thorough testing to find out the root cause
-        let needs_resize = if cfg!(target_os = "android") {
+        let needs_resize = if !size_usable {
+            self.pending_physical_size = None;
+            self.pending_size_streak = 0;
+            false
+        } else if cfg!(target_os = "android") {
             let new_size = [physical_w, physical_h];
 
             let big_enough = new_size[0] >= 200 && new_size[1] >= 200;
@@ -326,11 +361,10 @@ impl EguiMapState {
                 }
             }
         } else {
-            let renderer_size_f = self.renderer.size().cast::<f32>();
-            let physical_size = logical_size * pixels_per_point;
+            let renderer_size = self.renderer.size();
 
-            physical_size[0] != renderer_size_f.width()
-                || physical_size[1] != renderer_size_f.height()
+            renderer_size.width() as u32 != physical_w
+                || renderer_size.height() as u32 != physical_h
         };
 
         // Fix desktop (win) beep problem with keyboard focus
@@ -411,7 +445,9 @@ impl EguiMapState {
 
             map.animate();
 
-            if needs_resize {
+            let view_size_lost = size_usable && map.view().size().is_zero();
+
+            if needs_resize || view_size_lost {
                 self.map_ready = true;
 
                 // This is the expensive call that:
@@ -442,14 +478,13 @@ impl EguiMapState {
                 });
         }
 
-        if self.map_ready {
-            let map = map_handle.read();
-            map.load_layers();
-        }
-
         if self.requires_redraw.swap(false, Ordering::Relaxed) {
             let map = map_handle.read();
-            self.draw(&map);
+            if map.view().size().is_zero() {
+                self.requires_redraw.store(true, Ordering::Relaxed);
+            } else {
+                self.draw(&map);
+            }
         }
 
         let renderer_size = self.renderer.size().cast::<f32>();
@@ -529,6 +564,36 @@ impl EguiMapState {
         &mut self.renderer
     }
 
+    #[allow(missing_docs)]
+    pub fn memory_stats(&self) -> EguiMapMemoryStats {
+        let map = self.map.read();
+        let mut stats = EguiMapMemoryStats {
+            layer_count: map.layers().len(),
+            ..Default::default()
+        };
+        for layer in map.layers().iter() {
+            if let Some(raster) = layer.as_any().downcast_ref::<RasterTileLayer>() {
+                let tile_stats = raster.stats();
+                stats.raster_layers += 1;
+                stats.tile_states += tile_stats.tile_states;
+                stats.tile_state_capacity += tile_stats.tile_state_capacity;
+                stats.tile_images += tile_stats.image_count;
+                stats.decoded_image_bytes += tile_stats.decoded_image_bytes;
+                stats.decoded_image_capacity_bytes += tile_stats.decoded_image_capacity_bytes;
+                stats.active_tile_loads += tile_stats.active_loads;
+                stats.displayed_tiles += tile_stats.displayed_tiles;
+            }
+        }
+        let renderer = self.renderer.stats();
+        stats.gpu_texture_entries = renderer.texture_entries;
+        stats.gpu_live_texture_entries = renderer.live_texture_entries;
+        stats.gpu_render_target_bytes = renderer.render_target_bytes;
+        stats.gpu_image_bytes = renderer.gpu_image_bytes;
+        stats.gpu_packed_bundles = renderer.packed_bundles;
+        stats.gpu_packed_buffer_bytes = renderer.packed_buffer_bytes;
+        stats
+    }
+
     fn resize_map(&mut self, map: &mut Map, logical_size: Vec2, pixels_per_point: f32) {
         log::trace!(
             "Resizing map to logical size: {logical_size:?}, pixels_per_point: {pixels_per_point}"
@@ -540,17 +605,10 @@ impl EguiMapState {
 
         // Resize the renderer to physical size (accounting for pixel density)
         // Not sure if this correct approach for Android
-        let physical_size = if cfg!(target_os = "android") {
-            Size::new(
-                (logical_size.x * pixels_per_point).round().max(1.0) as u32,
-                (logical_size.y * pixels_per_point).round().max(1.0) as u32,
-            )
-        } else {
-            Size::new(
-                (logical_size.x * pixels_per_point) as u32,
-                (logical_size.y * pixels_per_point) as u32,
-            )
-        };
+        let physical_size = Size::new(
+            (logical_size.x * pixels_per_point).round().max(1.0) as u32,
+            (logical_size.y * pixels_per_point).round().max(1.0) as u32,
+        );
 
         if cfg!(target_os = "android") {
             log::trace!(
@@ -600,14 +658,72 @@ impl EguiMapState {
     }
 
     fn process_events(&mut self, map: &mut Map, events: &[Event], offset: [f32; 2]) {
+        let touch_input = cfg!(target_arch = "wasm32") || cfg!(target_os = "android");
         let contains_touch = events
             .iter()
             .any(|event| matches!(event, Event::Touch { .. }));
-        let suppress_synthesized_pointer = cfg!(target_os = "android")
-            && (contains_touch || self.event_processor.has_active_touches());
+
+        let starting_touches = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::Touch {
+                        phase: egui::TouchPhase::Start,
+                        ..
+                    }
+                )
+            })
+            .count();
+
+        if starting_touches > 0 {
+            self.event_processor.cancel_pointer_input();
+        }
+
+        let transitioning_to_multitouch =
+            self.event_processor.active_touch_count() + starting_touches >= 2
+                && !self.touch_gesture_multitouch;
+
+        if transitioning_to_multitouch {
+            self.touch_gesture_multitouch = true;
+            self.event_processor.cancel_pointer_input();
+
+            let tracked: Vec<TouchEvent> = self
+                .touch_positions
+                .iter()
+                .map(|(touch_id, position)| TouchEvent {
+                    touch_id: *touch_id,
+                    position: *position,
+                })
+                .collect();
+            self.event_processor.sync_touch_positions(&tracked);
+        }
+        let multitouch = self.touch_gesture_multitouch;
+
         let mut pending_touch_moves = Vec::new();
 
         for event in events {
+            if let Event::Touch { id, phase, pos, .. } = event {
+                match phase {
+                    egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                        self.touch_positions.remove(&id.0);
+                    }
+                    _ => {
+                        self.touch_positions
+                            .insert(id.0, Self::local_pointer_position(*pos, offset));
+                    }
+                }
+            }
+
+            // Browsers (including Android WebView) may emit a synthesized
+            // pointer move one frame after a touch starts. Forwarding that
+            // move alongside Galileo's touch stream causes a one-finger drag
+            // to be applied again when the second finger lands. While any
+            // direct touch is active, touch events are authoritative on every
+            // platform; pointer events are only for mouse input.
+            let suppress_synthesized_pointer =
+                contains_touch || self.event_processor.has_active_touches() || multitouch;
+
             if let Event::Touch {
                 id,
                 phase: egui::TouchPhase::Move,
@@ -615,6 +731,10 @@ impl EguiMapState {
                 ..
             } = event
             {
+                if !touch_input && !multitouch {
+                    continue;
+                }
+
                 pending_touch_moves.push(TouchEvent {
                     touch_id: id.0,
                     position: Self::local_pointer_position(*pos, offset),
@@ -626,7 +746,16 @@ impl EguiMapState {
                 continue;
             }
 
-            if !pending_touch_moves.is_empty() {
+            let registers_second_touch = transitioning_to_multitouch
+                && matches!(
+                    event,
+                    Event::Touch {
+                        phase: egui::TouchPhase::Start,
+                        ..
+                    }
+                );
+
+            if !pending_touch_moves.is_empty() && !registers_second_touch {
                 self.event_processor.handle(
                     RawUserEvent::TouchMoveBatch(std::mem::take(&mut pending_touch_moves)),
                     map,
@@ -652,6 +781,36 @@ impl EguiMapState {
         if !pending_touch_moves.is_empty() {
             self.event_processor
                 .handle(RawUserEvent::TouchMoveBatch(pending_touch_moves), map);
+        }
+
+        if !self.event_processor.has_active_touches() {
+            self.touch_gesture_multitouch = false;
+            self.touch_positions.clear();
+        }
+
+        if log::log_enabled!(log::Level::Debug) && !events.is_empty() {
+            let summary = events
+                .iter()
+                .map(|event| match event {
+                    Event::Touch { id, phase, .. } => format!("touch{}:{phase:?}", id.0),
+                    Event::PointerMoved(_) => "ptrmove".to_owned(),
+                    Event::PointerButton { pressed, .. } => {
+                        format!("ptrbtn:{}", if *pressed { "down" } else { "up" })
+                    }
+                    Event::MouseWheel { .. } => "wheel".to_owned(),
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let view = map.view();
+            log::debug!(
+                "input frame: contacts={} gesture_multitouch={multitouch} pointer_down={} events=[{summary}] resolution={:.3} size={}x{}",
+                self.event_processor.active_touch_count(),
+                self.event_processor.is_pointer_down(),
+                view.resolution(),
+                view.size().width(),
+                view.size().height()
+            );
         }
     }
 

@@ -1,9 +1,12 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use bytes::Bytes;
 use maybe_sync::{MaybeSend, MaybeSync};
 use parking_lot::Mutex;
-use quick_cache::sync::Cache;
+use quick_cache::{Weighter, sync::Cache};
 use web_time::{Duration, Instant};
 
 use crate::TileSchema;
@@ -16,14 +19,30 @@ use crate::render::render_bundle::RenderBundle;
 use crate::render::{Canvas, ImagePaint, PackedBundle};
 use crate::tile_schema::{TileIndex, WrappingTileIndex};
 
-const IMAGE_CACHE_SIZE: usize = 5000;
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
+const IMAGE_CACHE_SIZE: usize = 256;
+
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+const IMAGE_CACHE_SIZE: usize = 1024;
+
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
+const DEFAULT_IMAGE_CACHE_BYTES: u64 = 192 * 1024 * 1024;
+
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+const DEFAULT_IMAGE_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
+const MAX_CONCURRENT_TILE_LOADS: usize = 8;
+
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+const MAX_CONCURRENT_TILE_LOADS: usize = 32;
 const TILE_LOADING_RETRY_AFTER: Duration = Duration::from_secs(8);
 const TILE_ERROR_RETRY_AFTER: Duration = Duration::from_secs(2);
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
 const MAX_TILE_PACKS_PER_FRAME: usize = 3;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 const MAX_TILE_PACKS_PER_FRAME: usize = 8;
 
 /// Provider of tlies for a [`RusterTileLayer`](super::RasterTileLayer).
@@ -97,7 +116,25 @@ impl RestTileLoader {
         if let Some(cache) = &self.cache
             && let Some(data) = cache.get(&url)
         {
+            log::trace!(
+                "Tile cache hit z={} x={} y={} bytes={}",
+                index.z,
+                index.x,
+                index.y,
+                data.len()
+            );
             return Ok(data);
+        }
+
+        if self.cache.is_some() {
+            log::trace!("Tile cache miss z={} x={} y={}", index.z, index.x, index.y);
+        } else {
+            log::trace!(
+                "Tile cache disabled; downloading z={} x={} y={}",
+                index.z,
+                index.x,
+                index.y
+            );
         }
 
         if self.offline_mode {
@@ -113,6 +150,14 @@ impl RestTileLoader {
             && let Err(error) = cache.insert(&url, &data)
         {
             log::warn!("Failed to write persistent cache entry: {error:?}");
+        } else if self.cache.is_some() {
+            log::trace!(
+                "Tile cache write z={} x={} y={} bytes={}",
+                index.z,
+                index.x,
+                index.y,
+                data.len()
+            );
         }
 
         Ok(data)
@@ -136,24 +181,80 @@ enum TileState {
     Error(Instant),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ImageWeighter;
+
+impl Weighter<TileIndex, Arc<DecodedImage>> for ImageWeighter {
+    fn weight(&self, _key: &TileIndex, value: &Arc<DecodedImage>) -> u32 {
+        value.byte_size().clamp(1, u32::MAX as usize) as u32
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RasterTileProvider {
     tile_cache: Mutex<Cache<WrappingTileIndex, TileState>>,
-    tile_images: Mutex<Cache<TileIndex, Arc<DecodedImage>>>,
+    tile_images: Mutex<Cache<TileIndex, Arc<DecodedImage>, ImageWeighter>>,
+    active_loads: AtomicUsize,
     tile_schema: TileSchema,
 }
 
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RasterTileStats {
+    pub tile_states: usize,
+    pub tile_state_capacity: u64,
+    pub image_count: usize,
+    pub decoded_image_bytes: u64,
+    pub decoded_image_capacity_bytes: u64,
+    pub active_loads: usize,
+    pub displayed_tiles: usize,
+}
+
 impl RasterTileProvider {
-    pub(crate) fn new(tile_schema: TileSchema) -> Self {
+    pub(crate) fn new(tile_schema: TileSchema, image_cache_bytes: Option<u64>) -> Self {
+        let image_cache_bytes = image_cache_bytes
+            .unwrap_or(DEFAULT_IMAGE_CACHE_BYTES)
+            .max(1);
         Self {
             tile_schema,
             tile_cache: Mutex::new(Cache::new(IMAGE_CACHE_SIZE)),
-            tile_images: Mutex::new(Cache::new(IMAGE_CACHE_SIZE)),
+            tile_images: Mutex::new(Cache::with_weighter(
+                IMAGE_CACHE_SIZE,
+                image_cache_bytes,
+                ImageWeighter,
+            )),
+            active_loads: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn stats(&self) -> RasterTileStats {
+        let tile_cache = self.tile_cache.lock();
+        let images = self.tile_images.lock();
+        RasterTileStats {
+            tile_states: tile_cache.len(),
+            tile_state_capacity: tile_cache.capacity(),
+            image_count: images.len(),
+            decoded_image_bytes: images.weight(),
+            decoded_image_capacity_bytes: images.capacity(),
+            active_loads: self.active_loads.load(Ordering::Acquire),
+            displayed_tiles: 0,
         }
     }
 }
 
 impl RasterTileProvider {
+    pub(crate) fn try_start_load(&self) -> bool {
+        self.active_loads
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < MAX_CONCURRENT_TILE_LOADS).then_some(active + 1)
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn finish_load(&self) {
+        self.active_loads.fetch_sub(1, Ordering::AcqRel);
+    }
+
     pub(crate) fn set_loading(&self, index: WrappingTileIndex) -> bool {
         let now = Instant::now();
         let tiles = self.tile_cache.lock();
@@ -167,7 +268,20 @@ impl RasterTileProvider {
                     false
                 }
             }
-            Some(TileState::Loaded) | Some(TileState::Rendered(_)) => true,
+            Some(TileState::Loaded) => {
+                if self
+                    .tile_images
+                    .lock()
+                    .get(&TileIndex::from(index))
+                    .is_some()
+                {
+                    true
+                } else {
+                    tiles.insert(index, TileState::Loading(now));
+                    false
+                }
+            }
+            Some(TileState::Rendered(_)) => true,
             Some(TileState::Error(failed_at)) => {
                 if now.duration_since(failed_at) < TILE_ERROR_RETRY_AFTER {
                     true
@@ -232,7 +346,7 @@ impl RasterTileProvider {
 
     fn pack_tile(
         tiles: &Cache<WrappingTileIndex, TileState>,
-        images: &Cache<TileIndex, Arc<DecodedImage>>,
+        images: &Cache<TileIndex, Arc<DecodedImage>, ImageWeighter>,
         tile_schema: &TileSchema,
         index: WrappingTileIndex,
         canvas: &dyn Canvas,
@@ -262,6 +376,8 @@ impl RasterTileProvider {
 
         let packed = canvas.pack_bundle(&bundle);
         tiles.insert(index, TileState::Rendered(packed.into()));
+
+        log::trace!("Tile GPU packed z={} x={} y={}", index.z, index.x, index.y);
 
         true
     }

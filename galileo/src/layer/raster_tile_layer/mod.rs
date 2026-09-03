@@ -16,11 +16,15 @@ use crate::tile_schema::{TileSchema, WrappingTileIndex};
 use crate::view::MapView;
 
 mod provider;
-pub use provider::{RasterTileLoader, RestTileLoader};
+pub use provider::{RasterTileLoader, RasterTileStats, RestTileLoader};
 
 mod builder;
 pub use builder::RasterTileLayerBuilder;
 
+#[cfg(target_arch = "wasm32")]
+const FALLBACK_LEVELS: u32 = 1;
+
+#[cfg(not(target_arch = "wasm32"))]
 const FALLBACK_LEVELS: u32 = 3;
 
 /// Raster tile layers load prerendered tile sets using [tile loader](RasterTileLoader) and render them to the map.
@@ -51,7 +55,7 @@ impl RasterTileLayer {
             tile_loader: Arc::new(tile_loader),
             tile_container: Arc::new(TilesContainer::new(
                 tile_schema.clone(),
-                RasterTileProvider::new(tile_schema.clone()),
+                RasterTileProvider::new(tile_schema.clone(), None),
             )),
             tile_schema,
             messenger,
@@ -64,12 +68,13 @@ impl RasterTileLayer {
         tile_schema: TileSchema,
         messenger: Option<Box<dyn Messenger>>,
         attribution: Option<Attribution>,
+        image_cache_bytes: Option<u64>,
     ) -> Self {
         Self {
             tile_loader: tile_loader.into(),
             tile_container: Arc::new(TilesContainer::new(
                 tile_schema.clone(),
-                RasterTileProvider::new(tile_schema.clone()),
+                RasterTileProvider::new(tile_schema.clone(), image_cache_bytes),
             )),
             tile_schema,
             messenger: messenger.map(|m| m.into()),
@@ -147,7 +152,12 @@ impl RasterTileLayer {
         tiles: Arc<TilesContainer<(), RasterTileProvider>>,
         messenger: Option<Arc<dyn Messenger>>,
     ) {
+        if !tiles.tile_provider.try_start_load() {
+            return;
+        }
+
         if tiles.tile_provider.set_loading(index) {
+            tiles.tile_provider.finish_load();
             // Already loading
             return;
         }
@@ -156,6 +166,13 @@ impl RasterTileLayer {
 
         match load_result {
             Ok(decoded_image) => {
+                log::trace!(
+                    "Tile decoded z={} x={} y={} bytes={}",
+                    index.z,
+                    index.x,
+                    index.y,
+                    decoded_image.byte_size()
+                );
                 tiles.tile_provider.set_loaded(index, decoded_image);
 
                 if let Some(messenger) = messenger {
@@ -163,7 +180,12 @@ impl RasterTileLayer {
                 }
             }
             Err(err) => {
-                log::debug!("Failed to load tile: {err}");
+                log::trace!(
+                    "Tile load failed z={} x={} y={} error={err}",
+                    index.z,
+                    index.x,
+                    index.y
+                );
                 tiles.tile_provider.set_error(index);
 
                 if let Some(messenger) = messenger {
@@ -171,6 +193,8 @@ impl RasterTileLayer {
                 }
             }
         }
+
+        tiles.tile_provider.finish_load();
     }
 
     /// Preload tiles for the given `view`.
@@ -188,6 +212,13 @@ impl RasterTileLayer {
     /// Returns tile schema of the layer.
     pub fn tile_schema(&self) -> &TileSchema {
         &self.tile_schema
+    }
+
+    #[allow(missing_docs)]
+    pub fn stats(&self) -> RasterTileStats {
+        let mut stats = self.tile_container.tile_provider.stats();
+        stats.displayed_tiles = self.tile_container.tiles.lock().len();
+        stats
     }
 }
 
