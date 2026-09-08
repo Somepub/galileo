@@ -636,7 +636,7 @@ impl EguiMapState {
         } else {
             FilterMode::Nearest
         };
-        log::debug!("Using filter mode: {filter_mode:?}");
+        log::trace!("Using filter mode: {filter_mode:?}");
 
         let texture_id = self
             .egui_render_state
@@ -803,7 +803,7 @@ impl EguiMapState {
                 .collect::<Vec<_>>()
                 .join(" ");
             let view = map.view();
-            log::debug!(
+            log::trace!(
                 "input frame: contacts={} gesture_multitouch={multitouch} pointer_down={} events=[{summary}] resolution={:.3} size={}x{}",
                 self.event_processor.active_touch_count(),
                 self.event_processor.is_pointer_down(),

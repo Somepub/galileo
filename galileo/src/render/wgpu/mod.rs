@@ -2,8 +2,8 @@ use std::any::Any;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
-use std::sync::{Arc, Weak, atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering}};
-use web_time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Weak};
 
 use ahash::HashMap;
 use cfg_if::cfg_if;
@@ -12,6 +12,7 @@ use galileo_types::cartesian::{Rect, Size, Vector2};
 use lyon::tessellation::VertexBuffers;
 use nalgebra::{Point4, Rotation3, Vector3};
 use parking_lot::Mutex;
+use web_time::Duration;
 use wgpu::util::DeviceExt;
 use wgpu::{
     Adapter, BindGroup, Buffer, BufferAddress, BufferDescriptor, BufferUsages,
@@ -510,6 +511,12 @@ impl WgpuRenderer {
     ///
     /// This must be called if a window size is change before any render calls are done.
     pub fn resize(&mut self, new_size: Size<u32>) {
+        if cfg!(target_os = "android") {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
         let format = self.target_format();
         let Some(renderer_targets) = &mut self.renderer_targets else {
             return;
@@ -901,9 +908,14 @@ impl WgpuRenderer {
             .pipelines
             .create_image_texture(&self.device, &self.queue, image);
 
-        self.textures
-            .lock()
-            .insert(hash, (Arc::downgrade(image), texture.clone(), image.byte_size() as u64));
+        self.textures.lock().insert(
+            hash,
+            (
+                Arc::downgrade(image),
+                texture.clone(),
+                image.byte_size() as u64,
+            ),
+        );
 
         texture
     }
