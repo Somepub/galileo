@@ -374,7 +374,7 @@ impl EguiMapState {
         if self.event_processor.is_dragging()
             || self.event_processor.is_pointer_down()
             || self.event_processor.has_active_touches()
-            || response.hovered()
+            || response.contains_pointer()
         {
             let wants_kb = ui.ctx().egui_wants_keyboard_input();
 
