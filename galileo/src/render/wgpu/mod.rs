@@ -68,6 +68,7 @@ pub struct WgpuRenderer {
     background: Color,
     textures: Mutex<TexturesMap>,
     horizon_options: Option<HorizonOptions>,
+    antialiasing: bool,
 }
 
 struct RendererTargets {
@@ -166,6 +167,7 @@ impl WgpuRenderer {
             background: DEFAULT_BACKGROUND,
             textures: Default::default(),
             horizon_options: Some(HorizonOptions::default()),
+            antialiasing: true,
         })
     }
 
@@ -352,6 +354,7 @@ impl WgpuRenderer {
             background: DEFAULT_BACKGROUND,
             textures: Default::default(),
             horizon_options: Some(HorizonOptions::default()),
+            antialiasing: true,
         };
         renderer.init_renderer_targets(render_target);
 
@@ -368,6 +371,7 @@ impl WgpuRenderer {
             background: DEFAULT_BACKGROUND,
             textures: Default::default(),
             horizon_options: Some(HorizonOptions::default()),
+            antialiasing: true,
         };
 
         renderer.init_target_texture(size);
@@ -378,6 +382,11 @@ impl WgpuRenderer {
     /// Set the background color for the map.
     pub fn set_background(&mut self, color: Color) {
         self.background = color;
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_antialiasing(&mut self, antialiasing: bool) {
+        self.antialiasing = antialiasing;
     }
 
     /// Returns `true` if the renderer can be used to draw to.
@@ -694,12 +703,17 @@ impl WgpuRenderer {
 
             {
                 let background = self.background.to_f32_array();
+                let (target, resolve_target) = if self.antialiasing {
+                    (&renderer_targets.multisampling_view, Some(view))
+                } else {
+                    (view, None)
+                };
                 let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Render Pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &renderer_targets.multisampling_view,
+                        view: target,
                         depth_slice: None,
-                        resolve_target: Some(view),
+                        resolve_target,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color {
                                 r: background[0] as f64,
@@ -987,6 +1001,9 @@ impl Canvas for WgpuCanvas<'_> {
             return;
         }
 
+        let options = RenderOptions {
+            antialias: options.antialias && self.renderer.antialiasing,
+        };
         let mut encoder =
             self.renderer
                 .device
@@ -1203,9 +1220,15 @@ impl Canvas for WgpuCanvas<'_> {
                 });
 
         {
-            let view = &self.renderer_targets.multisampling_view;
-            let resolve_target = Some(self.view);
-            let depth_view = &self.renderer_targets.stencil_view_multisample;
+            let (view, resolve_target, depth_view) = if self.renderer.antialiasing {
+                (
+                    &self.renderer_targets.multisampling_view,
+                    Some(self.view),
+                    &self.renderer_targets.stencil_view_multisample,
+                )
+            } else {
+                (self.view, None, &self.renderer_targets.stencil_view)
+            };
 
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Render Pass"),
@@ -1304,6 +1327,7 @@ impl Canvas for WgpuCanvas<'_> {
                 self.renderer_targets.pipelines.render_screen_set(
                     &set.0.data,
                     &mut render_pass,
+                    self.renderer.antialiasing,
                     index as u32,
                 );
             }

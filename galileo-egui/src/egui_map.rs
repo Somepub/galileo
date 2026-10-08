@@ -164,6 +164,7 @@ pub struct EguiMapState {
     pending_size_streak: u8,
     touch_gesture_multitouch: bool,
     touch_positions: HashMap<u64, Point2>,
+    render_scale: f32,
 }
 
 #[allow(missing_docs)]
@@ -258,6 +259,7 @@ impl EguiMapState {
             options.horizon_options
         };
         renderer.set_horizon_options(horizon);
+        renderer.set_antialiasing(options.antialiasing);
 
         let texture = renderer
             .get_target_texture_view()
@@ -289,6 +291,7 @@ impl EguiMapState {
             pending_size_streak: 0,
             touch_gesture_multitouch: false,
             touch_positions: HashMap::new(),
+            render_scale: options.render_scale,
         }
     }
 
@@ -312,8 +315,12 @@ impl EguiMapState {
             logical_size
         };
 
-        let physical_w = (logical_for_resize.x * pixels_per_point).round().max(1.0) as u32;
-        let physical_h = (logical_for_resize.y * pixels_per_point).round().max(1.0) as u32;
+        let physical_w = (logical_for_resize.x * pixels_per_point * self.render_scale)
+            .round()
+            .max(1.0) as u32;
+        let physical_h = (logical_for_resize.y * pixels_per_point * self.render_scale)
+            .round()
+            .max(1.0) as u32;
 
         if cfg!(target_os = "android") {
             log::trace!(
@@ -606,8 +613,12 @@ impl EguiMapState {
         // Resize the renderer to physical size (accounting for pixel density)
         // Not sure if this correct approach for Android
         let physical_size = Size::new(
-            (logical_size.x * pixels_per_point).round().max(1.0) as u32,
-            (logical_size.y * pixels_per_point).round().max(1.0) as u32,
+            (logical_size.x * pixels_per_point * self.render_scale)
+                .round()
+                .max(1.0) as u32,
+            (logical_size.y * pixels_per_point * self.render_scale)
+                .round()
+                .max(1.0) as u32,
         );
 
         if cfg!(target_os = "android") {
