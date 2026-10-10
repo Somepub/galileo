@@ -219,6 +219,31 @@ impl EguiMapState {
         handlers: impl IntoIterator<Item = Box<dyn UserEventHandler>>,
         options: EguiMapOptions,
     ) -> Self {
+        Self::new_shared_with_initial_size(
+            map,
+            ctx,
+            render_state,
+            handlers,
+            options,
+            [1.0, 1.0],
+            [1, 1],
+        )
+    }
+
+    /// Creates a shared map state with a known initial logical and physical size.
+    ///
+    /// Embedded surfaces should use this constructor when their size is already known. Starting
+    /// the off-screen renderer at the real size avoids a first-frame resize while the GPU surface
+    /// is being brought up.
+    pub fn new_shared_with_initial_size(
+        map: SharedMap,
+        ctx: egui::Context,
+        render_state: RenderState,
+        handlers: impl IntoIterator<Item = Box<dyn UserEventHandler>>,
+        options: EguiMapOptions,
+        initial_logical_size: [f64; 2],
+        initial_physical_size: [u32; 2],
+    ) -> Self {
         let requires_redraw = Arc::new(AtomicBool::new(true));
         let messenger = MapStateMessenger {
             context: ctx.clone(),
@@ -233,10 +258,11 @@ impl EguiMapState {
                 layer.set_messenger(Arc::new(messenger.clone()));
             }
 
-            // Set a default size so that render target can be created.
-            // This size will be replaced by the UI on the first frame.
-            let size = Size::new(1, 1);
-            map.set_size(size.cast());
+            let logical_size = Size::new(
+                initial_logical_size[0].max(1.0),
+                initial_logical_size[1].max(1.0),
+            );
+            map.set_size(logical_size);
 
             let view = map
                 .view()
@@ -246,12 +272,15 @@ impl EguiMapState {
             map.set_view(view);
         }
 
-        let size = Size::new(1, 1);
+        let renderer_size = Size::new(
+            initial_physical_size[0].max(1),
+            initial_physical_size[1].max(1),
+        );
 
         let mut renderer = WgpuRenderer::new_with_device_and_texture(
             render_state.device.clone(),
             render_state.queue.clone(),
-            size,
+            renderer_size,
         );
         let horizon = if cfg!(target_os = "android") {
             None
@@ -285,8 +314,8 @@ impl EguiMapState {
             texture_view: texture,
             event_processor,
             messenger,
-            map_ready: false,
-            last_physical_size: None,
+            map_ready: true,
+            last_physical_size: Some([renderer_size.width(), renderer_size.height()]),
             pending_physical_size: None,
             pending_size_streak: 0,
             touch_gesture_multitouch: false,
@@ -634,8 +663,8 @@ impl EguiMapState {
 
         self.renderer.resize(physical_size);
 
-        // After renderer is resized, a new texture is created, so we need to update its id that we
-        // use in UI.
+        // After the renderer is resized, its target texture changes. Keep the same egui texture ID
+        // and replace its bind group so existing UI meshes continue to reference the new target.
         let texture = self
             .renderer
             .get_target_texture_view()
@@ -649,13 +678,16 @@ impl EguiMapState {
         };
         log::trace!("Using filter mode: {filter_mode:?}");
 
-        let texture_id = self
-            .egui_render_state
+        self.egui_render_state
             .renderer
             .write()
-            .register_native_texture(&self.egui_render_state.device, &texture, filter_mode);
+            .update_egui_texture_from_wgpu_texture(
+                &self.egui_render_state.device,
+                &texture,
+                filter_mode,
+                self.texture_id,
+            );
 
-        self.texture_id = texture_id;
         self.texture_view = texture;
 
         map.redraw();
