@@ -1116,7 +1116,8 @@ impl Canvas for WgpuCanvas<'_> {
         let screen_sets = std::mem::take(&mut self.screen_sets);
         let mut sets: Vec<_> = screen_sets
             .iter()
-            .filter_map(|(set, _, offset)| {
+            .enumerate()
+            .filter_map(|(order, (set, _, offset))| {
                 let Some(locked) = set.try_lock() else {
                     // TODO: this means that the same tile is reused. We just wait for it to
                     // disappear from the map. This would result in some visual bugs, but not so
@@ -1133,7 +1134,7 @@ impl Canvas for WgpuCanvas<'_> {
                     );
                 let normalaized = projected_anchor / projected_anchor.w.abs();
 
-                Some((locked, normalaized, offset))
+                Some((locked, normalaized, offset, order))
             })
             .collect();
         sets.sort_by(|a, b| {
@@ -1143,18 +1144,20 @@ impl Canvas for WgpuCanvas<'_> {
                 _ => Ordering::Equal,
             };
 
-            displayed_cmp.then(
-                a.1.z
-                    .partial_cmp(&b.1.z)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
+            displayed_cmp
+                .then(
+                    a.1.z
+                        .partial_cmp(&b.1.z)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then(a.3.cmp(&b.3))
         });
 
         let now = web_time::Instant::now();
         let mut displayed: Vec<Rect<f32>> = vec![];
         let mut filtered_sets: Vec<_> = sets
             .into_iter()
-            .filter_map(|(mut set, anchor, offset)| {
+            .filter_map(|(mut set, anchor, offset, order)| {
                 if anchor.w <= 0.0 {
                     // The point is in imaginary plane
                     return None;
@@ -1176,15 +1179,15 @@ impl Canvas for WgpuCanvas<'_> {
                                 start_time: fade_out_start_time,
                             };
 
-                            Some((set, offset))
+                            Some((set, offset, anchor.z, order))
                         }
                         RenderSetState::Displayed => {
                             set.state = RenderSetState::FadingOut {
                                 start_time: web_time::Instant::now(),
                             };
-                            Some((set, offset))
+                            Some((set, offset, anchor.z, order))
                         }
-                        RenderSetState::FadingOut { .. } => Some((set, offset)),
+                        RenderSetState::FadingOut { .. } => Some((set, offset, anchor.z, order)),
                     }
                 } else {
                     // Showing the set
@@ -1206,10 +1209,15 @@ impl Canvas for WgpuCanvas<'_> {
                         _ => {}
                     }
 
-                    Some((set, offset))
+                    Some((set, offset, anchor.z, order))
                 }
             })
             .collect();
+        filtered_sets.sort_by(|a, b| {
+            a.2.partial_cmp(&b.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.3.cmp(&b.3))
+        });
 
         let mut is_animating = false;
         let mut encoder =
@@ -1259,7 +1267,7 @@ impl Canvas for WgpuCanvas<'_> {
 
             let instances: Vec<DisplayInstance> = filtered_sets
                 .iter_mut()
-                .map(|(set, offset)| {
+                .map(|(set, offset, _, _)| {
                     let opacity = match set.state {
                         RenderSetState::Hidden => 0.0,
                         RenderSetState::FadingIn { start_time } => {
