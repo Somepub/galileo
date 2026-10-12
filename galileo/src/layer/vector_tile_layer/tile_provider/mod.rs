@@ -180,6 +180,10 @@ impl VectorTileProvider {
         self.messenger = Some(messenger);
     }
 
+    pub(crate) fn reset_renderer_cache(&self) {
+        self.tiles.write().reset_renderer_cache();
+    }
+
     /// Notifies the messenger about a change to be processed by the map.
     // TODO: This method should not be here. This requires some refactoring.
     pub fn request_redraw(&self) {

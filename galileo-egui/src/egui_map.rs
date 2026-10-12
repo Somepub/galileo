@@ -230,11 +230,10 @@ impl EguiMapState {
         )
     }
 
-    /// Creates a shared map state with a known initial logical and physical size.
+    /// Creates shared map state with explicit initial logical and physical dimensions.
     ///
-    /// Embedded surfaces should use this constructor when their size is already known. Starting
-    /// the off-screen renderer at the real size avoids a first-frame resize while the GPU surface
-    /// is being brought up.
+    /// The logical dimensions are used by Galileo's map view. The physical dimensions are used
+    /// for the off-screen GPU render target before the first resize event arrives.
     pub fn new_shared_with_initial_size(
         map: SharedMap,
         ctx: egui::Context,
@@ -276,7 +275,6 @@ impl EguiMapState {
             initial_physical_size[0].max(1),
             initial_physical_size[1].max(1),
         );
-
         let mut renderer = WgpuRenderer::new_with_device_and_texture(
             render_state.device.clone(),
             render_state.queue.clone(),
@@ -491,9 +489,10 @@ impl EguiMapState {
                 // - creates a new TextureView
                 // - calls register_native_texture(...)
                 self.resize_map(&mut map, logical_for_resize, pixels_per_point);
+            }
 
+            if map.view().dpi_scale_factor() != pixels_per_point {
                 let view = map.view().clone().with_dpi_scale_factor(pixels_per_point);
-
                 map.set_view(view);
             }
         }
@@ -663,8 +662,6 @@ impl EguiMapState {
 
         self.renderer.resize(physical_size);
 
-        // After the renderer is resized, its target texture changes. Keep the same egui texture ID
-        // and replace its bind group so existing UI meshes continue to reference the new target.
         let texture = self
             .renderer
             .get_target_texture_view()

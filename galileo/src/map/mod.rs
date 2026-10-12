@@ -102,6 +102,16 @@ impl Map {
         }
     }
 
+    /// Invalidates device-specific resources retained by all map layers.
+    ///
+    /// Call this before rendering the map with a newly created GPU device. Layer data remains
+    /// available and is repacked or reloaded on subsequent frames.
+    pub fn reset_renderer_cache(&mut self) {
+        for layer in self.layers.iter_mut() {
+            layer.reset_renderer_cache();
+        }
+    }
+
     /// Request redraw of the map.
     pub fn redraw(&self) {
         if let Some(messenger) = &self.messenger {

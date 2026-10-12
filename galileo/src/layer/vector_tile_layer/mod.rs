@@ -96,6 +96,11 @@ impl Layer for VectorTileLayer {
         self.tile_provider.set_messenger(messenger);
     }
 
+    fn reset_renderer_cache(&mut self) {
+        self.displayed_tiles.reset_renderer_cache();
+        self.tile_provider.reset_renderer_cache();
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

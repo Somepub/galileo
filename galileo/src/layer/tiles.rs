@@ -170,6 +170,10 @@ where
             .store(duration.as_millis() as u64, Ordering::Relaxed);
     }
 
+    pub(crate) fn reset_renderer_cache(&self) {
+        self.tiles.lock().clear();
+    }
+
     fn requires_animation(&self) -> bool {
         self.fade_in_duration.load(Ordering::Relaxed) > 1
     }

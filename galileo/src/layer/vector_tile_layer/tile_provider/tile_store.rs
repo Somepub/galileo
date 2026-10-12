@@ -221,6 +221,11 @@ impl TileStore {
             self.mvt_tiles.remove(&tile_index);
         }
     }
+
+    pub(super) fn reset_renderer_cache(&mut self) {
+        self.processed.clear();
+        self.mvt_tiles.clear();
+    }
 }
 
 #[cfg(test)]

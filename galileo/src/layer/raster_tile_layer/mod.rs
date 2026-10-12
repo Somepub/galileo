@@ -302,6 +302,11 @@ impl Layer for RasterTileLayer {
         self.messenger = Some(messenger);
     }
 
+    fn reset_renderer_cache(&mut self) {
+        self.tile_container.reset_renderer_cache();
+        self.tile_container.tile_provider.reset_renderer_cache();
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

@@ -240,6 +240,10 @@ impl RasterTileProvider {
             displayed_tiles: 0,
         }
     }
+
+    pub(crate) fn reset_renderer_cache(&self) {
+        self.tile_cache.lock().clear();
+    }
 }
 
 impl RasterTileProvider {

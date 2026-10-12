@@ -385,6 +385,10 @@ where
         *self.messenger.write() = Some(messenger);
     }
 
+    fn reset_renderer_cache(&mut self) {
+        self.drop_render_cache();
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -448,6 +452,10 @@ where
         *self.messenger.write() = Some(messenger);
     }
 
+    fn reset_renderer_cache(&mut self) {
+        self.drop_render_cache();
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -498,6 +506,10 @@ where
 
     fn set_messenger(&mut self, messenger: Arc<dyn Messenger>) {
         *self.messenger.write() = Some(messenger);
+    }
+
+    fn reset_renderer_cache(&mut self) {
+        self.drop_render_cache();
     }
 
     fn as_any(&self) -> &dyn Any {
