@@ -244,10 +244,7 @@ impl EguiMapState {
         initial_physical_size: [u32; 2],
     ) -> Self {
         let requires_redraw = Arc::new(AtomicBool::new(true));
-        let messenger = MapStateMessenger {
-            context: ctx.clone(),
-            requires_redraw: requires_redraw.clone(),
-        };
+        let messenger = MapStateMessenger::new(ctx.clone(), requires_redraw.clone());
 
         {
             let mut map = map.write();
@@ -944,17 +941,97 @@ impl EguiMapState {
     }
 }
 
+/// Requests repaints without touching the egui context lock on the calling thread.
+///
+/// Galileo calls the messenger while the map is locked (`Map::redraw`, `animate_to`, layer
+/// loads). The UI thread takes the map lock while inside an egui pass, so asking egui for a
+/// repaint from a thread that holds the map lock deadlocks both. On native targets the repaint
+/// is handed to a forwarder thread that holds no map lock.
 #[derive(Debug, Clone)]
 pub struct MapStateMessenger {
     pub requires_redraw: Arc<AtomicBool>,
     pub context: egui::Context,
+    #[cfg(not(target_arch = "wasm32"))]
+    repaint: std::sync::mpsc::SyncSender<()>,
+}
+
+impl MapStateMessenger {
+    pub fn new(context: egui::Context, requires_redraw: Arc<AtomicBool>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let repaint = {
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<()>(1);
+            let repaint_context = context.clone();
+            std::thread::Builder::new()
+                .name("galileo-repaint".to_owned())
+                .spawn(move || {
+                    for () in receiver {
+                        repaint_context.request_repaint();
+                    }
+                })
+                .expect("failed to spawn the map repaint forwarder");
+            sender
+        };
+
+        Self {
+            requires_redraw,
+            context,
+            #[cfg(not(target_arch = "wasm32"))]
+            repaint,
+        }
+    }
 }
 
 impl Messenger for MapStateMessenger {
     fn request_redraw(&self) {
         log::trace!("Redraw requested");
         if !self.requires_redraw.swap(true, Ordering::Relaxed) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = self.repaint.try_send(());
+            #[cfg(target_arch = "wasm32")]
             self.context.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MapStateMessenger;
+    use galileo::Messenger;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn redraw_request_reaches_the_egui_context() {
+        let messenger =
+            MapStateMessenger::new(egui::Context::default(), Arc::new(AtomicBool::new(false)));
+
+        messenger.request_redraw();
+
+        assert!(messenger.requires_redraw.load(Ordering::Relaxed));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !messenger.context.has_requested_repaint() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(messenger.context.has_requested_repaint());
+    }
+
+    #[test]
+    fn redraw_request_does_not_wait_for_a_locked_egui_context() {
+        let context = egui::Context::default();
+        let messenger = MapStateMessenger::new(context.clone(), Arc::new(AtomicBool::new(false)));
+        let (done_sender, done_receiver) = std::sync::mpsc::channel();
+
+        context.memory_mut(|_| {
+            let messenger = messenger.clone();
+            std::thread::spawn(move || {
+                messenger.request_redraw();
+                let _ = done_sender.send(());
+            });
+            assert!(
+                done_receiver.recv_timeout(Duration::from_secs(2)).is_ok(),
+                "request_redraw blocked on the egui context lock"
+            );
+        });
     }
 }
