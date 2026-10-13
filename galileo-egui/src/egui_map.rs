@@ -324,7 +324,9 @@ impl EguiMapState {
 
     /// Lets the map know that it should be rendered on the next render cycle.
     pub fn request_redraw(&self) {
-        self.map.read().redraw();
+        if let Some(map) = self.map.try_read() {
+            map.redraw();
+        }
     }
 
     /// Renders the map into UI.
@@ -469,13 +471,15 @@ impl EguiMapState {
             });
 
             if !events.is_empty() {
-                let mut map = map_handle.write();
-                self.process_events(&mut map, &events, [-rect.left(), -rect.top()]);
+                if let Some(mut map) = map_handle.try_write() {
+                    self.process_events(&mut map, &events, [-rect.left(), -rect.top()]);
+                } else {
+                    ui.ctx().request_repaint();
+                }
             }
         }
 
-        {
-            let mut map = map_handle.write();
+        if let Some(mut map) = map_handle.try_write() {
 
             map.animate();
 
@@ -495,12 +499,13 @@ impl EguiMapState {
                 let view = map.view().clone().with_dpi_scale_factor(pixels_per_point);
                 map.set_view(view);
             }
+        } else {
+            ui.ctx().request_repaint();
         }
 
-        let attributions = {
-            let map = map_handle.read();
-            self.collect_attributions(&map)
-        };
+        let attributions = map_handle
+            .try_read()
+            .and_then(|map| self.collect_attributions(&map));
 
         if let Some(attributions) = attributions {
             egui::Window::new("Attributions")
@@ -514,11 +519,15 @@ impl EguiMapState {
         }
 
         if self.requires_redraw.swap(false, Ordering::Relaxed) {
-            let map = map_handle.read();
-            if map.view().size().is_zero() {
-                self.requires_redraw.store(true, Ordering::Relaxed);
+            if let Some(map) = map_handle.try_read() {
+                if map.view().size().is_zero() {
+                    self.requires_redraw.store(true, Ordering::Relaxed);
+                } else {
+                    self.draw(&map);
+                }
             } else {
-                self.draw(&map);
+                self.requires_redraw.store(true, Ordering::Relaxed);
+                ui.ctx().request_repaint();
             }
         }
 
