@@ -2,9 +2,10 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use galileo_types::cartesian::Vector2;
-use provider::RasterTileProvider;
+use provider::{RasterTileProvider, TileLoadRequest};
 use web_time::Duration;
 
 use super::Layer;
@@ -12,8 +13,34 @@ use super::tiles::TilesContainer;
 use crate::layer::attribution::Attribution;
 use crate::messenger::Messenger;
 use crate::render::{BundleToDraw, Canvas, RenderOptions};
-use crate::tile_schema::{TileSchema, WrappingTileIndex};
+use crate::tile_schema::{TileIndex, TileSchema, WrappingTileIndex};
 use crate::view::MapView;
+
+fn log_slow_tile_stage(stage: &str, duration: Duration, index: TileIndex) {
+    let threshold = if stage == "gpu_pack" { 30 } else { 250 };
+    if duration.as_millis() < threshold {
+        return;
+    }
+
+    static LAST_LOG: OnceLock<parking_lot::Mutex<Option<web_time::Instant>>> = OnceLock::new();
+    let now = web_time::Instant::now();
+    let mut last_log = LAST_LOG
+        .get_or_init(|| parking_lot::Mutex::new(None))
+        .lock();
+    if last_log.is_some_and(|last| now.duration_since(last) < Duration::from_secs(5)) {
+        return;
+    }
+
+    *last_log = Some(now);
+    log::warn!(
+        "Tile pipeline slow stage={} duration_ms={} z={} x={} y={}",
+        stage,
+        duration.as_millis(),
+        index.z,
+        index.x,
+        index.y
+    );
+}
 
 mod provider;
 pub use provider::{RasterTileLoader, RasterTileStats, RestTileLoader};
@@ -97,7 +124,7 @@ impl RasterTileLayer {
 
     fn fallback_z_levels(&self, exact_z: u32) -> Vec<u32> {
         let min_z = exact_z.saturating_sub(FALLBACK_LEVELS);
-        (min_z..exact_z).collect()
+        (min_z..exact_z).rev().collect()
     }
 
     fn fallback_tile_indices(&self, view: &MapView, exact_z: u32) -> Vec<WrappingTileIndex> {
@@ -151,18 +178,28 @@ impl RasterTileLayer {
         tile_loader: Arc<dyn RasterTileLoader>,
         tiles: Arc<TilesContainer<(), RasterTileProvider>>,
         messenger: Option<Arc<dyn Messenger>>,
+        mut request: TileLoadRequest,
+        _guard: TileLoadGuard,
     ) {
-        if !tiles.tile_provider.try_start_load() {
+        let request_id = request.request_id;
+        let load_result = tokio::select! {
+            _ = request.cancellation.changed() => {
+                tiles.tile_provider.set_cancelled(index, request_id);
+                if let Some(messenger) = &messenger {
+                    messenger.request_redraw();
+                }
+                return;
+            }
+            result = load_tile_with_timeout(tile_loader, index.into()) => result,
+        };
+
+        if *request.cancellation.borrow() {
+            tiles.tile_provider.set_cancelled(index, request_id);
+            if let Some(messenger) = &messenger {
+                messenger.request_redraw();
+            }
             return;
         }
-
-        if tiles.tile_provider.set_loading(index) {
-            tiles.tile_provider.finish_load();
-            // Already loading
-            return;
-        }
-
-        let load_result = tile_loader.load(index.into()).await;
 
         match load_result {
             Ok(decoded_image) => {
@@ -173,7 +210,9 @@ impl RasterTileLayer {
                     index.y,
                     decoded_image.byte_size()
                 );
-                tiles.tile_provider.set_loaded(index, decoded_image);
+                tiles
+                    .tile_provider
+                    .set_loaded(index, request_id, decoded_image);
 
                 if let Some(messenger) = messenger {
                     messenger.request_redraw();
@@ -186,25 +225,69 @@ impl RasterTileLayer {
                     index.x,
                     index.y
                 );
-                tiles.tile_provider.set_error(index);
+                let retry_after = tiles.tile_provider.set_error(index, request_id);
 
                 if let Some(messenger) = messenger {
                     messenger.request_redraw();
+                    if let Some(retry_after) = retry_after {
+                        schedule_tile_retry(
+                            messenger,
+                            std::time::Duration::from_millis(retry_after.as_millis() as u64),
+                        );
+                    }
                 }
             }
         }
 
-        tiles.tile_provider.finish_load();
+        drop(request);
+    }
+
+    fn schedule_tile_load(
+        index: WrappingTileIndex,
+        visible: bool,
+        tile_loader: Arc<dyn RasterTileLoader>,
+        tiles: Arc<TilesContainer<(), RasterTileProvider>>,
+        messenger: Option<Arc<dyn Messenger>>,
+    ) {
+        let Some(request) = tiles.tile_provider.begin_load(index, visible) else {
+            return;
+        };
+        let guard = TileLoadGuard {
+            index,
+            request_id: request.request_id,
+            tiles: tiles.clone(),
+        };
+        crate::async_runtime::spawn(async move {
+            Self::load_tile(index, tile_loader, tiles, messenger, request, guard).await;
+        });
     }
 
     /// Preload tiles for the given `view`.
     pub async fn load_tiles(&self, view: &MapView) {
         if let Some(iter) = self.tile_schema.iter_tiles(view) {
-            for index in iter {
-                let tile_provider = self.tile_loader.clone();
-                let messenger = self.messenger.clone();
-
-                Self::load_tile(index, tile_provider, self.tile_container.clone(), messenger).await;
+            let indices = iter.collect::<Vec<_>>();
+            self.tile_container
+                .tile_provider
+                .update_desired_tiles(&indices);
+            for index in indices {
+                let Some(request) = self.tile_container.tile_provider.begin_load(index, true)
+                else {
+                    continue;
+                };
+                let guard = TileLoadGuard {
+                    index,
+                    request_id: request.request_id,
+                    tiles: self.tile_container.clone(),
+                };
+                Self::load_tile(
+                    index,
+                    self.tile_loader.clone(),
+                    self.tile_container.clone(),
+                    self.messenger.clone(),
+                    request,
+                    guard,
+                )
+                .await;
             }
         }
     }
@@ -276,25 +359,33 @@ impl Layer for RasterTileLayer {
         }
 
         let exact_z = exact_indices[0].z;
+        let fallback_indices = self.fallback_tile_indices(view, exact_z);
+        let mut desired_indices = exact_indices.clone();
+        for index in &fallback_indices {
+            push_unique(&mut desired_indices, *index);
+        }
+        self.tile_container
+            .tile_provider
+            .update_desired_tiles(&desired_indices);
 
         for index in exact_indices {
-            let tile_provider = self.tile_loader.clone();
-            let container = self.tile_container.clone();
-            let messenger = self.messenger.clone();
-
-            crate::async_runtime::spawn(async move {
-                Self::load_tile(index, tile_provider, container, messenger).await;
-            });
+            Self::schedule_tile_load(
+                index,
+                true,
+                self.tile_loader.clone(),
+                self.tile_container.clone(),
+                self.messenger.clone(),
+            );
         }
 
-        for fallback_index in self.fallback_tile_indices(view, exact_z) {
-            let tile_provider = self.tile_loader.clone();
-            let container = self.tile_container.clone();
-            let messenger = self.messenger.clone();
-
-            crate::async_runtime::spawn(async move {
-                Self::load_tile(fallback_index, tile_provider, container, messenger).await;
-            });
+        for fallback_index in fallback_indices {
+            Self::schedule_tile_load(
+                fallback_index,
+                false,
+                self.tile_loader.clone(),
+                self.tile_container.clone(),
+                self.messenger.clone(),
+            );
         }
     }
 
@@ -324,8 +415,90 @@ impl Layer for RasterTileLayer {
     }
 }
 
+struct TileLoadGuard {
+    index: WrappingTileIndex,
+    request_id: u64,
+    tiles: Arc<TilesContainer<(), RasterTileProvider>>,
+}
+
+impl Drop for TileLoadGuard {
+    fn drop(&mut self) {
+        self.tiles
+            .tile_provider
+            .set_cancelled(self.index, self.request_id);
+    }
+}
+
 fn push_unique(indices: &mut Vec<WrappingTileIndex>, index: WrappingTileIndex) {
     if !indices.contains(&index) {
         indices.push(index);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn load_tile_with_timeout(
+    tile_loader: Arc<dyn RasterTileLoader>,
+    index: TileIndex,
+) -> Result<crate::decoded_image::DecodedImage, crate::error::GalileoError> {
+    wait_for_tile(
+        tile_loader.load(index),
+        std::time::Duration::from_secs(30),
+        index,
+    )
+    .await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn wait_for_tile(
+    future: impl std::future::Future<
+        Output = Result<crate::decoded_image::DecodedImage, crate::error::GalileoError>,
+    >,
+    timeout: std::time::Duration,
+    index: TileIndex,
+) -> Result<crate::decoded_image::DecodedImage, crate::error::GalileoError> {
+    let started = web_time::Instant::now();
+    match tokio::time::timeout(timeout, future).await {
+        Ok(result) => result,
+        Err(_) => {
+            log_slow_tile_stage("request_timeout", started.elapsed(), index);
+            Err(crate::error::GalileoError::Generic(
+                "tile request timed out".to_owned(),
+            ))
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn load_tile_with_timeout(
+    tile_loader: Arc<dyn RasterTileLoader>,
+    index: TileIndex,
+) -> Result<crate::decoded_image::DecodedImage, crate::error::GalileoError> {
+    tile_loader.load(index).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn schedule_tile_retry(messenger: Arc<dyn Messenger>, retry_after: std::time::Duration) {
+    crate::async_runtime::spawn(async move {
+        tokio::time::sleep(retry_after).await;
+        messenger.request_redraw();
+    });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_tile_load_is_timed_out() {
+        let result = wait_for_tile(
+            std::future::pending::<
+                Result<crate::decoded_image::DecodedImage, crate::error::GalileoError>,
+            >(),
+            std::time::Duration::from_millis(5),
+            TileIndex::new(1, 1, 1),
+        )
+        .await;
+
+        assert!(result.is_err());
     }
 }

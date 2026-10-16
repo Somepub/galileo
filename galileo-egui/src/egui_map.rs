@@ -941,6 +941,15 @@ impl EguiMapState {
     }
 }
 
+impl Drop for EguiMapState {
+    fn drop(&mut self) {
+        self.egui_render_state
+            .renderer
+            .write()
+            .free_texture(&self.texture_id);
+    }
+}
+
 /// Requests repaints without touching the egui context lock on the calling thread.
 ///
 /// Galileo calls the messenger while the map is locked (`Map::redraw`, `animate_to`, layer

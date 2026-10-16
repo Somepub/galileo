@@ -694,6 +694,8 @@ impl WgpuRenderer {
 
     /// Renders the map to the given texture.
     pub fn render_to_texture_view(&self, map: &Map, view: &TextureView) {
+        self.trim_textures();
+
         if let Some(renderer_targets) = &self.renderer_targets {
             let mut encoder = self
                 .device
@@ -744,8 +746,6 @@ impl WgpuRenderer {
         let Some(renderer_targets) = &self.renderer_targets else {
             return Ok(());
         };
-
-        self.trim_textures();
 
         let texture = renderer_targets.render_target.texture()?;
         let view = texture.view();
@@ -873,7 +873,7 @@ impl WgpuRenderer {
         textures.retain(|_, (image_ref, _, _)| image_ref.strong_count() > 0);
         let removed = before.saturating_sub(textures.len());
         if removed > 0 {
-            log::debug!(
+            log::trace!(
                 "GPU texture cache trimmed removed={} remaining={}",
                 removed,
                 textures.len()
