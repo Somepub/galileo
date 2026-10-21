@@ -74,8 +74,8 @@ pub struct WgpuRenderer {
 struct RendererTargets {
     render_target: RenderTarget,
     pipelines: Pipelines,
-    multisampling_view: TextureView,
-    stencil_view_multisample: TextureView,
+    multisampling_view: Option<TextureView>,
+    stencil_view_multisample: Option<TextureView>,
     stencil_view: TextureView,
     horizon_effect: Option<HorizonPipeline>,
 }
@@ -240,8 +240,12 @@ impl WgpuRenderer {
         let size = render_target.size();
         let format = render_target.format();
 
-        let multisampling_view = Self::create_multisample_texture(&self.device, size, format);
-        let stencil_view_multisample = Self::create_stencil_texture(&self.device, size, 4);
+        let multisampling_view = self
+            .antialiasing
+            .then(|| Self::create_multisample_texture(&self.device, size, format));
+        let stencil_view_multisample = self
+            .antialiasing
+            .then(|| Self::create_stencil_texture(&self.device, size, 4));
         let stencil_view = Self::create_stencil_texture(&self.device, size, 1);
 
         let pipelines = Pipelines::create(&self.device, format);
@@ -364,6 +368,16 @@ impl WgpuRenderer {
     /// Creates a new rendering using the given wgpu device and queue, and rendering to a texture
     /// with the given size.
     pub fn new_with_device_and_texture(device: Device, queue: Queue, size: Size<u32>) -> Self {
+        Self::new_with_device_and_texture_and_antialiasing(device, queue, size, true)
+    }
+
+    #[allow(missing_docs)]
+    pub fn new_with_device_and_texture_and_antialiasing(
+        device: Device,
+        queue: Queue,
+        size: Size<u32>,
+        antialiasing: bool,
+    ) -> Self {
         let mut renderer = Self {
             device,
             queue,
@@ -371,7 +385,7 @@ impl WgpuRenderer {
             background: DEFAULT_BACKGROUND,
             textures: Default::default(),
             horizon_options: Some(HorizonOptions::default()),
-            antialiasing: true,
+            antialiasing,
         };
 
         renderer.init_target_texture(size);
@@ -386,7 +400,28 @@ impl WgpuRenderer {
 
     #[allow(missing_docs)]
     pub fn set_antialiasing(&mut self, antialiasing: bool) {
+        if self.antialiasing == antialiasing {
+            return;
+        }
         self.antialiasing = antialiasing;
+
+        let Some((size, format)) = self
+            .renderer_targets
+            .as_ref()
+            .map(|targets| (targets.render_target.size(), targets.render_target.format()))
+        else {
+            return;
+        };
+
+        let multisampling_view =
+            antialiasing.then(|| Self::create_multisample_texture(&self.device, size, format));
+        let stencil_view_multisample =
+            antialiasing.then(|| Self::create_stencil_texture(&self.device, size, 4));
+
+        if let Some(targets) = &mut self.renderer_targets {
+            targets.multisampling_view = multisampling_view;
+            targets.stencil_view_multisample = stencil_view_multisample;
+        }
     }
 
     /// Returns `true` if the renderer can be used to draw to.
@@ -548,10 +583,12 @@ impl WgpuRenderer {
                 }
             }
 
-            renderer_targets.multisampling_view =
-                Self::create_multisample_texture(&self.device, new_size, format);
-            renderer_targets.stencil_view_multisample =
-                Self::create_stencil_texture(&self.device, new_size, 4);
+            renderer_targets.multisampling_view = self
+                .antialiasing
+                .then(|| Self::create_multisample_texture(&self.device, new_size, format));
+            renderer_targets.stencil_view_multisample = self
+                .antialiasing
+                .then(|| Self::create_stencil_texture(&self.device, new_size, 4));
             renderer_targets.stencil_view = Self::create_stencil_texture(&self.device, new_size, 1);
         }
     }
@@ -706,7 +743,13 @@ impl WgpuRenderer {
             {
                 let background = self.background.to_f32_array();
                 let (target, resolve_target) = if self.antialiasing {
-                    (&renderer_targets.multisampling_view, Some(view))
+                    (
+                        renderer_targets
+                            .multisampling_view
+                            .as_ref()
+                            .expect("multisampling target missing while antialiasing is enabled"),
+                        Some(view),
+                    )
                 } else {
                     (view, None)
                 };
@@ -1014,9 +1057,15 @@ impl Canvas for WgpuCanvas<'_> {
         {
             let (view, resolve_target, depth_view) = if options.antialias {
                 (
-                    &self.renderer_targets.multisampling_view,
+                    self.renderer_targets
+                        .multisampling_view
+                        .as_ref()
+                        .expect("multisampling target missing while antialiasing is enabled"),
                     Some(self.view),
-                    &self.renderer_targets.stencil_view_multisample,
+                    self.renderer_targets
+                        .stencil_view_multisample
+                        .as_ref()
+                        .expect("multisample depth target missing while antialiasing is enabled"),
                 )
             } else {
                 (self.view, None, &self.renderer_targets.stencil_view)
@@ -1230,9 +1279,15 @@ impl Canvas for WgpuCanvas<'_> {
         {
             let (view, resolve_target, depth_view) = if self.renderer.antialiasing {
                 (
-                    &self.renderer_targets.multisampling_view,
+                    self.renderer_targets
+                        .multisampling_view
+                        .as_ref()
+                        .expect("multisampling target missing while antialiasing is enabled"),
                     Some(self.view),
-                    &self.renderer_targets.stencil_view_multisample,
+                    self.renderer_targets
+                        .stencil_view_multisample
+                        .as_ref()
+                        .expect("multisample depth target missing while antialiasing is enabled"),
                 )
             } else {
                 (self.view, None, &self.renderer_targets.stencil_view)

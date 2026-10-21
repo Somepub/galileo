@@ -272,10 +272,11 @@ impl EguiMapState {
             initial_physical_size[0].max(1),
             initial_physical_size[1].max(1),
         );
-        let mut renderer = WgpuRenderer::new_with_device_and_texture(
+        let mut renderer = WgpuRenderer::new_with_device_and_texture_and_antialiasing(
             render_state.device.clone(),
             render_state.queue.clone(),
             renderer_size,
+            options.antialiasing,
         );
         let horizon = if cfg!(target_os = "android") {
             None
@@ -283,7 +284,6 @@ impl EguiMapState {
             options.horizon_options
         };
         renderer.set_horizon_options(horizon);
-        renderer.set_antialiasing(options.antialiasing);
 
         let texture = renderer
             .get_target_texture_view()
