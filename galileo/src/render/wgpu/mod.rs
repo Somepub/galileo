@@ -44,7 +44,33 @@ const DEFAULT_BACKGROUND: Color = Color::WHITE;
 const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth24PlusStencil8;
 const TARGET_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
-type TexturesMap = HashMap<u64, (Weak<DecodedImage>, Arc<BindGroup>, u64)>;
+type TexturesMap = HashMap<u64, TextureCacheEntry>;
+
+struct TextureCacheEntry {
+    images: Vec<Weak<DecodedImage>>,
+    texture: Arc<WgpuTexture>,
+}
+
+pub(super) struct WgpuTexture {
+    pub(super) bind_group: Arc<BindGroup>,
+    byte_size: u64,
+}
+
+impl WgpuTexture {
+    fn new(bind_group: Arc<BindGroup>, byte_size: u64) -> Self {
+        LIVE_GPU_IMAGE_BYTES.fetch_add(byte_size, AtomicOrdering::Relaxed);
+        Self {
+            bind_group,
+            byte_size,
+        }
+    }
+}
+
+impl Drop for WgpuTexture {
+    fn drop(&mut self) {
+        LIVE_GPU_IMAGE_BYTES.fetch_sub(self.byte_size, AtomicOrdering::Relaxed);
+    }
+}
 
 #[allow(missing_docs)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -59,6 +85,7 @@ pub struct WgpuRendererStats {
 
 static LIVE_PACKED_BUNDLES: AtomicUsize = AtomicUsize::new(0);
 static LIVE_PACKED_BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE_GPU_IMAGE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Render backend that uses `wgpu` crate to render the map.
 pub struct WgpuRenderer {
@@ -913,7 +940,10 @@ impl WgpuRenderer {
     pub fn trim_textures(&self) {
         let mut textures = self.textures.lock();
         let before = textures.len();
-        textures.retain(|_, (image_ref, _, _)| image_ref.strong_count() > 0);
+        textures.retain(|_, entry| {
+            entry.images.retain(|image| image.strong_count() > 0);
+            !entry.images.is_empty()
+        });
         let removed = before.saturating_sub(textures.len());
         if removed > 0 {
             log::trace!(
@@ -932,15 +962,23 @@ impl WgpuRenderer {
             .as_ref()
             .map(|targets| {
                 let size = targets.render_target.size();
-                size.width() as u64 * size.height() as u64 * 4
+                let pixels = size.width() as u64 * size.height() as u64;
+                let target_bytes = if matches!(&targets.render_target, RenderTarget::Texture(..)) {
+                    pixels * 4
+                } else {
+                    0
+                };
+                let stencil_bytes = pixels * 4;
+                let multisample_bytes = if self.antialiasing { pixels * 32 } else { 0 };
+                target_bytes + stencil_bytes + multisample_bytes
             })
             .unwrap_or_default();
-        let gpu_image_bytes = textures.values().map(|(_, _, bytes)| *bytes).sum();
+        let gpu_image_bytes = LIVE_GPU_IMAGE_BYTES.load(AtomicOrdering::Relaxed);
         WgpuRendererStats {
             texture_entries: textures.len(),
             live_texture_entries: textures
                 .values()
-                .filter(|(image, _, _)| image.strong_count() > 0)
+                .filter(|entry| entry.images.iter().any(|image| image.strong_count() > 0))
                 .count(),
             render_target_bytes,
             gpu_image_bytes,
@@ -949,29 +987,37 @@ impl WgpuRenderer {
         }
     }
 
-    fn get_or_create_image_texture(&self, image: &Arc<DecodedImage>) -> Arc<BindGroup> {
+    fn get_or_create_image_texture(&self, image: &Arc<DecodedImage>) -> Arc<WgpuTexture> {
         let mut hasher = ahash::AHasher::default();
         image.hash(&mut hasher);
         let hash = hasher.finish();
 
-        if let Some((_, texture, _)) = self.textures.lock().get(&hash) {
-            return texture.clone();
+        let mut textures = self.textures.lock();
+        if let Some(entry) = textures.get_mut(&hash) {
+            if !entry
+                .images
+                .iter()
+                .any(|existing| Weak::ptr_eq(existing, &Arc::downgrade(image)))
+            {
+                entry.images.push(Arc::downgrade(image));
+            }
+            return entry.texture.clone();
         }
 
-        let texture = self
+        let bind_group = self
             .renderer_targets
             .as_ref()
             .expect("trying to use pipelines of uninitialized renderer")
             .pipelines
             .create_image_texture(&self.device, &self.queue, image);
+        let texture = Arc::new(WgpuTexture::new(bind_group, image.byte_size() as u64));
 
-        self.textures.lock().insert(
+        textures.insert(
             hash,
-            (
-                Arc::downgrade(image),
-                texture.clone(),
-                image.byte_size() as u64,
-            ),
+            TextureCacheEntry {
+                images: vec![Arc::downgrade(image)],
+                texture: texture.clone(),
+            },
         );
 
         texture
@@ -1412,6 +1458,7 @@ struct WgpuPackedBundle {
 
     screen_sets: Vec<Arc<Mutex<WgpuScreenSet>>>,
     resource_bytes: u64,
+    image_bytes: u64,
 }
 
 struct WgpuScreenSet {
@@ -1557,12 +1604,15 @@ impl WgpuPackedBundle {
             dot_buffers,
             screen_sets,
             resource_bytes: 0,
+            image_bytes: 0,
         };
         let resource_bytes = packed.resource_bytes();
+        let image_bytes = packed.image_bytes();
         LIVE_PACKED_BUNDLES.fetch_add(1, AtomicOrdering::Relaxed);
         LIVE_PACKED_BUFFER_BYTES.fetch_add(resource_bytes, AtomicOrdering::Relaxed);
         let mut packed = packed;
         packed.resource_bytes = resource_bytes;
+        packed.image_bytes = image_bytes;
         packed
     }
 
@@ -1589,6 +1639,21 @@ impl WgpuPackedBundle {
                 WgpuScreenSetData::Vertex(buffers) => vertex_bytes(buffers),
                 WgpuScreenSetData::Image(image) => image.vertex_buffer.size(),
             });
+        }
+        bytes
+    }
+
+    fn image_bytes(&self) -> u64 {
+        let mut bytes = self
+            .image_buffers
+            .iter()
+            .map(|image| image.texture.byte_size)
+            .sum::<u64>();
+        for screen_set in &self.screen_sets {
+            let screen_set = screen_set.lock();
+            if let WgpuScreenSetData::Image(image) = &screen_set.data {
+                bytes = bytes.saturating_add(image.texture.byte_size);
+            }
         }
         bytes
     }
@@ -1627,6 +1692,10 @@ impl WgpuPackedBundle {
 impl PackedBundle for WgpuPackedBundle {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn memory_size_bytes(&self) -> u64 {
+        self.resource_bytes.saturating_add(self.image_bytes)
     }
 }
 

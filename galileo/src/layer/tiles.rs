@@ -17,6 +17,18 @@ const DEFAULT_FADE_IN_DURATION: Duration = Duration::from_millis(0);
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_FADE_IN_DURATION: Duration = Duration::from_millis(300);
 
+#[cfg(target_os = "android")]
+const DISPLAYED_FALLBACK_BYTES: u64 = 32 * 1024 * 1024;
+
+#[cfg(not(target_os = "android"))]
+const DISPLAYED_FALLBACK_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(target_os = "android")]
+const DISPLAYED_FALLBACK_TILES: usize = 256;
+
+#[cfg(not(target_os = "android"))]
+const DISPLAYED_FALLBACK_TILES: usize = 1024;
+
 #[derive(Clone)]
 pub(crate) struct DisplayedTile<StyleId: Copy> {
     pub(crate) index: WrappingTileIndex,
@@ -145,12 +157,21 @@ where
 
         selected.sort_by_key(|key| key.0.z);
 
+        let mut fallback_bytes = 0u64;
+        let mut fallback_tiles = 0usize;
         for key in &selected {
             let Some(tile) = displayed_tiles.remove(key) else {
                 continue;
             };
 
-            new_displayed.insert(*key, tile);
+            let tile_bytes = tile.bundle.memory_size_bytes();
+            if fallback_tiles < DISPLAYED_FALLBACK_TILES
+                && tile_bytes <= DISPLAYED_FALLBACK_BYTES.saturating_sub(fallback_bytes)
+            {
+                fallback_bytes = fallback_bytes.saturating_add(tile_bytes);
+                fallback_tiles += 1;
+                new_displayed.insert(*key, tile);
+            }
         }
 
         for tile in needed_tiles {
@@ -171,6 +192,10 @@ where
     }
 
     pub(crate) fn reset_renderer_cache(&self) {
+        self.tiles.lock().clear();
+    }
+
+    pub(crate) fn trim_memory(&self) {
         self.tiles.lock().clear();
     }
 

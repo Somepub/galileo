@@ -60,6 +60,25 @@ impl DecodedImage {
         }))
     }
 
+    #[cfg(feature = "image")]
+    pub(crate) fn decode_with_max_dimension(
+        bytes: &[u8],
+        max_dimension: u32,
+    ) -> Result<Self, GalileoError> {
+        let reader = image::io::Reader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|_| GalileoError::ImageDecode)?;
+        let (width, height) = reader
+            .into_dimensions()
+            .map_err(|_| GalileoError::ImageDecode)?;
+        if width > max_dimension || height > max_dimension {
+            return Err(GalileoError::Generic(
+                "tile image dimensions exceed size limit".into(),
+            ));
+        }
+        Self::decode(bytes)
+    }
+
     /// Create a DecodedImage from a buffer of raw RGBA pixels.
     // #[cfg(not(target_arch = "wasm32"))]
     pub fn from_raw(

@@ -398,6 +398,13 @@ impl Layer for RasterTileLayer {
         self.tile_container.tile_provider.reset_renderer_cache();
     }
 
+    fn trim_memory(&mut self, aggressive: bool) {
+        self.tile_container.tile_provider.trim_memory(aggressive);
+        if aggressive {
+            self.tile_container.trim_memory();
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

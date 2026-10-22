@@ -5,8 +5,8 @@ use wgpu::{BindGroup, BindGroupLayout, Device, RenderPass, RenderPipeline, Textu
 
 use super::image::WgpuImage;
 use crate::render::render_bundle::screen_set::ScreenSetImageVertex;
-use crate::render::wgpu::DisplayInstance;
 use crate::render::wgpu::pipelines::{default_pipeline_descriptor, default_targets};
+use crate::render::wgpu::{DisplayInstance, WgpuTexture};
 
 const INDICES: &[u16] = &[1, 0, 2, 1, 2, 3];
 
@@ -80,7 +80,7 @@ impl ScreenSetImagePipeline {
     pub fn create_image(
         &self,
         device: &Device,
-        texture: Arc<BindGroup>,
+        texture: Arc<WgpuTexture>,
         vertices: &[ScreenSetImageVertex; 4],
     ) -> WgpuImage {
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -90,7 +90,7 @@ impl ScreenSetImagePipeline {
         });
 
         WgpuImage {
-            texture_bind_group: texture,
+            texture,
             vertex_buffer,
         }
     }
@@ -102,7 +102,7 @@ impl ScreenSetImagePipeline {
         antialiasing: bool,
         bundle_index: u32,
     ) {
-        let bind_group: &BindGroup = &image.texture_bind_group;
+        let bind_group: &BindGroup = &image.texture.bind_group;
         render_pass.set_bind_group(1, bind_group, &[]);
 
         render_pass.set_pipeline(if antialiasing {

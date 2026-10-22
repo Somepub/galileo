@@ -28,16 +28,22 @@ const IMAGE_CACHE_SIZE: usize = 256;
 const IMAGE_CACHE_SIZE: usize = 1024;
 
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
-const DEFAULT_IMAGE_CACHE_BYTES: u64 = 192 * 1024 * 1024;
+const DEFAULT_IMAGE_CACHE_BYTES: u64 = 96 * 1024 * 1024;
 
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-const DEFAULT_IMAGE_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_IMAGE_CACHE_BYTES: u64 = 192 * 1024 * 1024;
+
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
+const RENDERED_TILE_CACHE_BYTES: u64 = 96 * 1024 * 1024;
+
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+const RENDERED_TILE_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
 const MAX_CONCURRENT_TILE_LOADS: usize = 8;
 
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-const MAX_CONCURRENT_TILE_LOADS: usize = 32;
+const MAX_CONCURRENT_TILE_LOADS: usize = 16;
 const TILE_ERROR_RETRY_AFTER: Duration = Duration::from_secs(2);
 const TILE_ERROR_RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -130,14 +136,23 @@ impl RestTileLoader {
             super::log_slow_tile_stage("cache_read", started.elapsed(), index);
             let cached = cached_result?;
             if let Some(data) = cached {
-                log::trace!(
-                    "Tile cache hit z={} x={} y={} bytes={}",
+                if data.len() <= crate::platform::MAX_TILE_DOWNLOAD_BYTES {
+                    log::trace!(
+                        "Tile cache hit z={} x={} y={} bytes={}",
+                        index.z,
+                        index.x,
+                        index.y,
+                        data.len()
+                    );
+                    return Ok(data);
+                }
+                log::warn!(
+                    "Removing oversized cached tile z={} x={} y={}",
                     index.z,
                     index.x,
-                    index.y,
-                    data.len()
+                    index.y
                 );
-                return Ok(data);
+                cache_remove(cache.clone(), url.clone()).await?;
             }
         }
 
@@ -158,7 +173,9 @@ impl RestTileLoader {
 
         log::trace!("Loading {url}");
         let started = Instant::now();
-        let result = crate::platform::instance().load_bytes_from_url(&url).await;
+        let result = crate::platform::instance()
+            .load_tile_bytes_from_url(&url)
+            .await;
         super::log_slow_tile_stage("download", started.elapsed(), index);
         let data = result?;
 
@@ -180,8 +197,13 @@ impl RasterTileLoader for RestTileLoader {
     async fn load(&self, index: TileIndex) -> Result<DecodedImage, GalileoError> {
         let bytes = self.download_tile(index).await?;
         let started = Instant::now();
-        let result = crate::platform::instance().decode_image(bytes).await;
+        let result = crate::platform::instance().decode_tile_image(bytes).await;
         super::log_slow_tile_stage("decode", started.elapsed(), index);
+        if result.is_err()
+            && let Some(cache) = &self.cache
+        {
+            cache_remove(cache.clone(), (self.url_source)(&index)).await?;
+        }
         result
     }
 }
@@ -229,6 +251,33 @@ async fn cache_insert(
     })
     .await
     .map_err(|error| GalileoError::Generic(error.to_string()))?
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn cache_remove(
+    cache: Arc<dyn PersistentCacheController<str, Bytes>>,
+    key: String,
+) -> Result<(), GalileoError> {
+    let permit = cache_io_semaphore()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|error| GalileoError::Generic(error.to_string()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        cache.remove(&key);
+    })
+    .await
+    .map_err(|error| GalileoError::Generic(error.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn cache_remove(
+    cache: Arc<dyn PersistentCacheController<str, Bytes>>,
+    key: String,
+) -> Result<(), GalileoError> {
+    cache.remove(&key);
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -287,9 +336,23 @@ impl Weighter<TileIndex, Arc<DecodedImage>> for ImageWeighter {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct TileStateWeighter;
+
+impl Weighter<WrappingTileIndex, TileState> for TileStateWeighter {
+    fn weight(&self, _key: &WrappingTileIndex, value: &TileState) -> u32 {
+        match value {
+            TileState::Rendered(bundle) => {
+                bundle.memory_size_bytes().clamp(1, u32::MAX as u64) as u32
+            }
+            _ => 1,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RasterTileProvider {
-    tile_cache: Mutex<Cache<WrappingTileIndex, TileState>>,
+    tile_cache: Mutex<Cache<WrappingTileIndex, TileState, TileStateWeighter>>,
     tile_images: Mutex<Cache<TileIndex, Arc<DecodedImage>, ImageWeighter>>,
     active_loads: Arc<AtomicUsize>,
     next_request_id: AtomicU64,
@@ -302,6 +365,8 @@ pub(crate) struct RasterTileProvider {
 pub struct RasterTileStats {
     pub tile_states: usize,
     pub tile_state_capacity: u64,
+    pub rendered_tile_cache_bytes: u64,
+    pub rendered_tile_cache_capacity_bytes: u64,
     pub image_count: usize,
     pub decoded_image_bytes: u64,
     pub decoded_image_capacity_bytes: u64,
@@ -316,7 +381,11 @@ impl RasterTileProvider {
             .max(1);
         Self {
             tile_schema,
-            tile_cache: Mutex::new(Cache::new(IMAGE_CACHE_SIZE)),
+            tile_cache: Mutex::new(Cache::with_weighter(
+                IMAGE_CACHE_SIZE,
+                RENDERED_TILE_CACHE_BYTES,
+                TileStateWeighter,
+            )),
             tile_images: Mutex::new(Cache::with_weighter(
                 IMAGE_CACHE_SIZE,
                 image_cache_bytes,
@@ -333,7 +402,9 @@ impl RasterTileProvider {
         let images = self.tile_images.lock();
         RasterTileStats {
             tile_states: tile_cache.len(),
-            tile_state_capacity: tile_cache.capacity(),
+            tile_state_capacity: IMAGE_CACHE_SIZE as u64,
+            rendered_tile_cache_bytes: tile_cache.weight(),
+            rendered_tile_cache_capacity_bytes: tile_cache.capacity(),
             image_count: images.len(),
             decoded_image_bytes: images.weight(),
             decoded_image_capacity_bytes: images.capacity(),
@@ -348,6 +419,17 @@ impl RasterTileProvider {
         }
         self.tile_cache.lock().clear();
         self.in_flight.lock().clear();
+    }
+
+    pub(crate) fn trim_memory(&self, aggressive: bool) {
+        self.tile_images.lock().clear();
+        if aggressive {
+            for (_, _, cancel) in self.in_flight.lock().values() {
+                cancel.send_replace(true);
+            }
+            self.tile_cache.lock().clear();
+            self.in_flight.lock().clear();
+        }
     }
 }
 

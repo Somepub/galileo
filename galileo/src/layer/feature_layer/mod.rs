@@ -389,6 +389,11 @@ where
         self.drop_render_cache();
     }
 
+    fn trim_memory(&mut self, aggressive: bool) {
+        self.drop_render_cache();
+        self.symbol.trim_memory(aggressive);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -456,6 +461,11 @@ where
         self.drop_render_cache();
     }
 
+    fn trim_memory(&mut self, aggressive: bool) {
+        self.drop_render_cache();
+        self.symbol.trim_memory(aggressive);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -510,6 +520,11 @@ where
 
     fn reset_renderer_cache(&mut self) {
         self.drop_render_cache();
+    }
+
+    fn trim_memory(&mut self, aggressive: bool) {
+        self.drop_render_cache();
+        self.symbol.trim_memory(aggressive);
     }
 
     fn as_any(&self) -> &dyn Any {

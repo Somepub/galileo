@@ -35,4 +35,7 @@ pub trait Symbol<F> {
         min_resolution: f64,
         bundle: &mut RenderBundle,
     );
+
+    #[allow(missing_docs)]
+    fn trim_memory(&mut self, _aggressive: bool) {}
 }

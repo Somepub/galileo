@@ -53,6 +53,11 @@ pub trait Canvas {
 pub trait PackedBundle: MaybeSend + MaybeSync {
     /// Used to convert from trait object into a specific type by the rendering backend.
     fn as_any(&self) -> &dyn Any;
+
+    #[allow(missing_docs)]
+    fn memory_size_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// Packed bundle that is ready to be renderred with the given parameters.

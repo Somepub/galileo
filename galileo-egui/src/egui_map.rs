@@ -174,6 +174,8 @@ pub struct EguiMapMemoryStats {
     pub raster_layers: usize,
     pub tile_states: usize,
     pub tile_state_capacity: u64,
+    pub rendered_tile_cache_bytes: u64,
+    pub rendered_tile_cache_capacity_bytes: u64,
     pub tile_images: usize,
     pub decoded_image_bytes: u64,
     pub decoded_image_capacity_bytes: u64,
@@ -606,6 +608,18 @@ impl EguiMapState {
     }
 
     #[allow(missing_docs)]
+    pub fn trim_memory(&mut self, aggressive: bool) {
+        let mut map = self.map.write();
+        for layer in map.layers_mut().iter_mut() {
+            layer.trim_memory(aggressive);
+        }
+        map.redraw();
+        drop(map);
+        self.renderer.trim_textures();
+        self.requires_redraw.store(true, Ordering::Release);
+    }
+
+    #[allow(missing_docs)]
     pub fn memory_stats(&self) -> EguiMapMemoryStats {
         let map = self.map.read();
         let mut stats = EguiMapMemoryStats {
@@ -618,6 +632,9 @@ impl EguiMapState {
                 stats.raster_layers += 1;
                 stats.tile_states += tile_stats.tile_states;
                 stats.tile_state_capacity += tile_stats.tile_state_capacity;
+                stats.rendered_tile_cache_bytes += tile_stats.rendered_tile_cache_bytes;
+                stats.rendered_tile_cache_capacity_bytes +=
+                    tile_stats.rendered_tile_cache_capacity_bytes;
                 stats.tile_images += tile_stats.image_count;
                 stats.decoded_image_bytes += tile_stats.decoded_image_bytes;
                 stats.decoded_image_capacity_bytes += tile_stats.decoded_image_capacity_bytes;

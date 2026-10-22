@@ -44,6 +44,8 @@ pub trait Layer: MaybeSend + MaybeSync {
     /// Implementations must keep CPU-side data and rebuild only resources tied to a renderer or
     /// device that may no longer exist.
     fn reset_renderer_cache(&mut self) {}
+    #[allow(missing_docs)]
+    fn trim_memory(&mut self, _aggressive: bool) {}
     /// A map stores layers as trait objects. This method can be used to convert the trait object into the concrete type.
     fn as_any(&self) -> &dyn Any;
     /// A map stores layers as trait objects. This method can be used to convert the trait object into the concrete type.
@@ -71,6 +73,10 @@ impl<T: Layer + 'static> Layer for Arc<RwLock<T>> {
 
     fn reset_renderer_cache(&mut self) {
         self.write().reset_renderer_cache()
+    }
+
+    fn trim_memory(&mut self, aggressive: bool) {
+        self.write().trim_memory(aggressive)
     }
 
     fn as_any(&self) -> &dyn Any {
