@@ -46,6 +46,12 @@ const MAX_CONCURRENT_TILE_LOADS: usize = 8;
 const MAX_CONCURRENT_TILE_LOADS: usize = 16;
 
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+const MAX_FALLBACK_TILE_LOADS: usize = 1;
+
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+const MAX_FALLBACK_TILE_LOADS: usize = 2;
+
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
 const MAX_TILE_PACKS_PER_FRAME: usize = 3;
 
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
@@ -320,11 +326,15 @@ pub(crate) struct TileLoadRequest {
 
 struct ActiveLoadPermit {
     active_loads: Arc<AtomicUsize>,
+    active_fallback_loads: Option<Arc<AtomicUsize>>,
 }
 
 impl Drop for ActiveLoadPermit {
     fn drop(&mut self) {
         self.active_loads.fetch_sub(1, Ordering::AcqRel);
+        if let Some(active_fallback_loads) = &self.active_fallback_loads {
+            active_fallback_loads.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -356,8 +366,9 @@ pub(crate) struct RasterTileProvider {
     tile_cache: Mutex<Cache<WrappingTileIndex, TileState, TileStateWeighter>>,
     tile_images: Mutex<Cache<TileIndex, Arc<DecodedImage>, ImageWeighter>>,
     active_loads: Arc<AtomicUsize>,
+    active_fallback_loads: Arc<AtomicUsize>,
     next_request_id: AtomicU64,
-    in_flight: Mutex<HashMap<WrappingTileIndex, (u64, bool, watch::Sender<bool>)>>,
+    in_flight: Mutex<HashMap<WrappingTileIndex, (u64, watch::Sender<bool>)>>,
     tile_schema: TileSchema,
 }
 
@@ -393,6 +404,7 @@ impl RasterTileProvider {
                 ImageWeighter,
             )),
             active_loads: Arc::new(AtomicUsize::new(0)),
+            active_fallback_loads: Arc::new(AtomicUsize::new(0)),
             next_request_id: AtomicU64::new(1),
             in_flight: Mutex::new(HashMap::new()),
         }
@@ -415,7 +427,7 @@ impl RasterTileProvider {
     }
 
     pub(crate) fn reset_renderer_cache(&self) {
-        for (_, _, cancel) in self.in_flight.lock().values() {
+        for (_, cancel) in self.in_flight.lock().values() {
             cancel.send_replace(true);
         }
         self.tile_cache.lock().clear();
@@ -425,7 +437,7 @@ impl RasterTileProvider {
     pub(crate) fn trim_memory(&self, aggressive: bool) {
         self.tile_images.lock().clear();
         if aggressive {
-            for (_, _, cancel) in self.in_flight.lock().values() {
+            for (_, cancel) in self.in_flight.lock().values() {
                 cancel.send_replace(true);
             }
             self.tile_cache.lock().clear();
@@ -445,6 +457,21 @@ impl RasterTileProvider {
             return None;
         }
 
+        let active_fallback_loads = if visible {
+            None
+        } else {
+            let active_fallback_loads = self.active_fallback_loads.clone();
+            let started = active_fallback_loads
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                    (active < MAX_FALLBACK_TILE_LOADS).then_some(active + 1)
+                })
+                .is_ok();
+            if !started {
+                return None;
+            }
+            Some(active_fallback_loads)
+        };
+
         let active_loads = self.active_loads.clone();
         let started = active_loads
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
@@ -452,20 +479,15 @@ impl RasterTileProvider {
             })
             .is_ok();
         if !started {
-            if visible {
-                let cancel = self
-                    .in_flight
-                    .lock()
-                    .values()
-                    .find(|entry| !entry.1 && !*entry.2.borrow())
-                    .map(|entry| entry.2.clone());
-                if let Some(cancel) = cancel {
-                    cancel.send_replace(true);
-                }
+            if let Some(active_fallback_loads) = &active_fallback_loads {
+                active_fallback_loads.fetch_sub(1, Ordering::AcqRel);
             }
             return None;
         }
-        let permit = ActiveLoadPermit { active_loads };
+        let permit = ActiveLoadPermit {
+            active_loads,
+            active_fallback_loads,
+        };
         let tiles = self.tile_cache.lock();
 
         match tiles.get(&index) {
@@ -511,9 +533,7 @@ impl RasterTileProvider {
                 cancel: cancel.clone(),
             },
         );
-        self.in_flight
-            .lock()
-            .insert(index, (request_id, visible, cancel));
+        self.in_flight.lock().insert(index, (request_id, cancel));
 
         Some(TileLoadRequest {
             request_id,
@@ -546,7 +566,7 @@ impl RasterTileProvider {
             .iter()
             .copied()
             .collect::<std::collections::HashSet<_>>();
-        for (index, (_, _, cancel)) in self.in_flight.lock().iter() {
+        for (index, (_, cancel)) in self.in_flight.lock().iter() {
             if !desired.contains(index) {
                 cancel.send_replace(true);
             }
@@ -614,7 +634,7 @@ impl RasterTileProvider {
 
     fn remove_in_flight(&self, index: WrappingTileIndex, request_id: u64) {
         let mut in_flight = self.in_flight.lock();
-        if matches!(in_flight.get(&index), Some((active_id, _, _)) if *active_id == request_id) {
+        if matches!(in_flight.get(&index), Some((active_id, _)) if *active_id == request_id) {
             in_flight.remove(&index);
         }
     }
@@ -711,13 +731,20 @@ mod tests {
     }
 
     #[test]
-    fn visible_tile_loads_preempt_fallback_work_at_capacity() {
+    fn fallback_loads_leave_capacity_for_visible_tiles() {
         let schema = TileSchemaBuilder::web_mercator(0..=6).build().unwrap();
         let provider = RasterTileProvider::new(schema, None);
-        let fallback_requests = (0..MAX_CONCURRENT_TILE_LOADS as i32)
+        let mut fallback_requests = (0..MAX_FALLBACK_TILE_LOADS as i32)
             .map(|x| {
                 provider
                     .begin_load(WrappingTileIndex::new(x, 0, 5), false)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let visible_requests = (0..(MAX_CONCURRENT_TILE_LOADS - MAX_FALLBACK_TILE_LOADS) as i32)
+            .map(|x| {
+                provider
+                    .begin_load(WrappingTileIndex::new(x, 0, 6), true)
                     .unwrap()
             })
             .collect::<Vec<_>>();
@@ -730,8 +757,40 @@ mod tests {
         assert!(
             fallback_requests
                 .iter()
-                .any(|request| *request.cancellation.borrow())
+                .all(|request| !*request.cancellation.borrow())
         );
+        drop(fallback_requests.remove(0));
+        assert!(
+            provider
+                .begin_load(WrappingTileIndex::new(50, 50, 6), true)
+                .is_some()
+        );
+        drop(visible_requests);
+    }
+
+    #[test]
+    fn fallback_loads_are_limited_to_preserve_visible_tile_capacity() {
+        let schema = TileSchemaBuilder::web_mercator(0..=6).build().unwrap();
+        let provider = RasterTileProvider::new(schema, None);
+        let fallback_requests = (0..MAX_FALLBACK_TILE_LOADS)
+            .map(|x| {
+                provider
+                    .begin_load(WrappingTileIndex::new(x as i32, 0, 5), false)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        assert!(
+            provider
+                .begin_load(WrappingTileIndex::new(99, 0, 5), false)
+                .is_none()
+        );
+        assert!(
+            provider
+                .begin_load(WrappingTileIndex::new(0, 0, 6), true)
+                .is_some()
+        );
+        drop(fallback_requests);
     }
 
     #[test]

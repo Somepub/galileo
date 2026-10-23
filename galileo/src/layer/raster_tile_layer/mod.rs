@@ -4,7 +4,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use galileo_types::cartesian::Vector2;
+use galileo_types::cartesian::{CartesianPoint2d, CartesianPoint3d, Point2, Vector2};
 use provider::{RasterTileProvider, TileLoadRequest};
 use web_time::Duration;
 
@@ -17,6 +17,15 @@ use crate::tile_schema::{TileIndex, TileSchema, WrappingTileIndex};
 use crate::view::MapView;
 
 fn log_slow_tile_stage(stage: &str, duration: Duration, index: TileIndex) {
+    log::trace!(
+        "Tile pipeline stage={} duration_ms={} z={} x={} y={}",
+        stage,
+        duration.as_millis(),
+        index.z,
+        index.x,
+        index.y
+    );
+
     let threshold = if stage == "gpu_pack" { 30 } else { 250 };
     if duration.as_millis() < threshold {
         return;
@@ -119,7 +128,32 @@ impl RasterTileLayer {
             return Vec::new();
         };
 
-        tile_iter.collect()
+        let mut indices = tile_iter.collect::<Vec<_>>();
+        self.prioritize_center_tiles(&mut indices, view);
+        indices
+    }
+
+    fn prioritize_center_tiles(&self, indices: &mut [WrappingTileIndex], view: &MapView) {
+        let Some(position) = view.projected_position() else {
+            return;
+        };
+        let center = Point2::new(position.x(), position.y());
+        let mut prioritized = indices
+            .iter()
+            .copied()
+            .map(|index| {
+                let distance = self
+                    .tile_schema
+                    .tile_bbox(index)
+                    .map(|bbox| bbox.center().distance_sq(&center))
+                    .unwrap_or(f64::INFINITY);
+                (index, distance)
+            })
+            .collect::<Vec<_>>();
+        prioritized.sort_by(|left, right| left.1.total_cmp(&right.1));
+        for (index, (prioritized_index, _)) in indices.iter_mut().zip(prioritized) {
+            *index = prioritized_index;
+        }
     }
 
     fn fallback_z_levels(&self, exact_z: u32) -> Vec<u32> {
@@ -140,7 +174,30 @@ impl RasterTileLayer {
             }
         }
 
-        result
+        let Some(position) = view.projected_position() else {
+            return result;
+        };
+        let center = Point2::new(position.x(), position.y());
+        let mut prioritized = result
+            .into_iter()
+            .map(|index| {
+                let distance = self
+                    .tile_schema
+                    .tile_bbox(index)
+                    .map(|bbox| bbox.center().distance_sq(&center))
+                    .unwrap_or(f64::INFINITY);
+                (index, distance)
+            })
+            .collect::<Vec<_>>();
+        prioritized.sort_by(|left, right| {
+            right
+                .0
+                .z
+                .cmp(&left.0.z)
+                .then_with(|| left.1.total_cmp(&right.1))
+        });
+
+        prioritized.into_iter().map(|(index, _)| index).collect()
     }
 
     fn exact_tiles_missing(&self, indices: &[WrappingTileIndex]) -> bool {
@@ -179,8 +236,15 @@ impl RasterTileLayer {
         tiles: Arc<TilesContainer<(), RasterTileProvider>>,
         messenger: Option<Arc<dyn Messenger>>,
         mut request: TileLoadRequest,
+        scheduled_at: web_time::Instant,
         _guard: TileLoadGuard,
     ) {
+        let started_at = web_time::Instant::now();
+        log_slow_tile_stage(
+            "task_queue",
+            started_at.duration_since(scheduled_at),
+            index.into(),
+        );
         let request_id = request.request_id;
         let load_result = tokio::select! {
             _ = request.cancellation.changed() => {
@@ -192,6 +256,14 @@ impl RasterTileLayer {
             }
             result = load_tile_with_timeout(tile_loader, index.into()) => result,
         };
+
+        log::trace!(
+            "Tile load finished total_ms={} z={} x={} y={}",
+            started_at.elapsed().as_millis(),
+            index.z,
+            index.x,
+            index.y
+        );
 
         if *request.cancellation.borrow() {
             tiles.tile_provider.set_cancelled(index, request_id);
@@ -252,13 +324,23 @@ impl RasterTileLayer {
         let Some(request) = tiles.tile_provider.begin_load(index, visible) else {
             return;
         };
+        let scheduled_at = web_time::Instant::now();
         let guard = TileLoadGuard {
             index,
             request_id: request.request_id,
             tiles: tiles.clone(),
         };
         crate::async_runtime::spawn(async move {
-            Self::load_tile(index, tile_loader, tiles, messenger, request, guard).await;
+            Self::load_tile(
+                index,
+                tile_loader,
+                tiles,
+                messenger,
+                request,
+                scheduled_at,
+                guard,
+            )
+            .await;
         });
     }
 
@@ -285,6 +367,7 @@ impl RasterTileLayer {
                     self.tile_container.clone(),
                     self.messenger.clone(),
                     request,
+                    web_time::Instant::now(),
                     guard,
                 )
                 .await;
@@ -359,7 +442,11 @@ impl Layer for RasterTileLayer {
         }
 
         let exact_z = exact_indices[0].z;
-        let fallback_indices = self.fallback_tile_indices(view, exact_z);
+        let fallback_indices = if self.exact_tiles_missing(&exact_indices) {
+            self.fallback_tile_indices(view, exact_z)
+        } else {
+            Vec::new()
+        };
         let mut desired_indices = exact_indices.clone();
         for index in &fallback_indices {
             push_unique(&mut desired_indices, *index);
@@ -368,20 +455,20 @@ impl Layer for RasterTileLayer {
             .tile_provider
             .update_desired_tiles(&desired_indices);
 
-        for index in exact_indices {
+        for fallback_index in fallback_indices {
             Self::schedule_tile_load(
-                index,
-                true,
+                fallback_index,
+                false,
                 self.tile_loader.clone(),
                 self.tile_container.clone(),
                 self.messenger.clone(),
             );
         }
 
-        for fallback_index in fallback_indices {
+        for index in exact_indices {
             Self::schedule_tile_load(
-                fallback_index,
-                false,
+                index,
+                true,
                 self.tile_loader.clone(),
                 self.tile_container.clone(),
                 self.messenger.clone(),

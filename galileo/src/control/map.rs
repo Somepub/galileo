@@ -31,7 +31,7 @@ impl Default for MapControllerConfiguration {
             zoom_duration: DEFAULT_ZOOM_DURATION,
             zoom_speed: 0.2,
             max_resolution: 156543.03392800014 / 8.0,
-            min_resolution: 156543.03392800014 / 8.0 / 2.0f64.powi(16),
+            min_resolution: 156543.03392800014 / 2.0f64.powi(21),
             rotation_speed: 1.0,
             min_rotation_x: 0f64,
             max_rotation_x: 80f64.to_radians(),
@@ -320,10 +320,9 @@ impl UserEventHandler for MapController {
             }
             UserEvent::Zoom(zoom, center) => {
                 let target_resolution = map.view().resolution() * zoom;
+                let (min_resolution, max_resolution) = self.resolution_bounds(map.view());
 
-                if target_resolution < self.config.min_resolution
-                    || target_resolution > self.config.max_resolution
-                {
+                if target_resolution < min_resolution || target_resolution > max_resolution {
                     return EventPropagation::Stop;
                 }
 
@@ -337,10 +336,9 @@ impl UserEventHandler for MapController {
             }
             UserEvent::Pinch { zoom, anchor } => {
                 let target_resolution = map.view().resolution() * zoom;
+                let (min_resolution, max_resolution) = self.resolution_bounds(map.view());
 
-                if target_resolution < self.config.min_resolution
-                    || target_resolution > self.config.max_resolution
-                {
+                if target_resolution < min_resolution || target_resolution > max_resolution {
                     return EventPropagation::Stop;
                 }
 
@@ -383,12 +381,14 @@ impl MapController {
 
     /// Adjusts target view according to the controller configuration.
     fn adjust_target_view(&self, mut target: MapView) -> MapView {
-        if target.resolution() < self.config.min_resolution {
-            target = target.with_resolution(self.config.min_resolution);
+        let (min_resolution, max_resolution) = self.resolution_bounds(&target);
+
+        if target.resolution() < min_resolution {
+            target = target.with_resolution(min_resolution);
         }
 
-        if target.resolution() > self.config.max_resolution {
-            target = target.with_resolution(self.config.max_resolution);
+        if target.resolution() > max_resolution {
+            target = target.with_resolution(max_resolution);
         }
 
         if target.rotation_x() > self.config.max_rotation_x {
@@ -408,6 +408,14 @@ impl MapController {
         }
 
         target
+    }
+
+    fn resolution_bounds(&self, view: &MapView) -> (f64, f64) {
+        let dpi_scale = f64::from(view.dpi_scale_factor().max(1.0));
+        (
+            self.config.min_resolution * dpi_scale,
+            self.config.max_resolution * dpi_scale,
+        )
     }
 }
 
@@ -444,6 +452,21 @@ mod tests {
         let target = target.with_resolution(100.0);
         let adjusted = controller.adjust_target_view(target);
         assert_relative_eq!(adjusted.resolution(), controller.config.max_resolution);
+    }
+
+    #[test]
+    fn zoom_limits_are_independent_of_display_scale() {
+        let controller = MapController::default();
+
+        for dpi_scale in [1.0, 1.5, 2.0, 3.0, 4.0] {
+            let target = MapView::new(&latlon!(0.0, 0.0), controller.config.min_resolution / 2.0)
+                .with_dpi_scale_factor(dpi_scale);
+            let adjusted = controller.adjust_target_view(target);
+            let logical_resolution = adjusted.resolution() / f64::from(dpi_scale);
+            let zoom = (156543.03392800014 / logical_resolution).log2();
+
+            assert_relative_eq!(zoom, 21.0, epsilon = 1e-10);
+        }
     }
 
     #[test]
