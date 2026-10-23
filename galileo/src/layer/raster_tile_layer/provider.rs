@@ -44,6 +44,13 @@ const MAX_CONCURRENT_TILE_LOADS: usize = 8;
 
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 const MAX_CONCURRENT_TILE_LOADS: usize = 16;
+
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
+const MAX_TILE_PACKS_PER_FRAME: usize = 3;
+
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+const MAX_TILE_PACKS_PER_FRAME: usize = 8;
+
 const TILE_ERROR_RETRY_AFTER: Duration = Duration::from_secs(2);
 const TILE_ERROR_RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -55,12 +62,6 @@ fn tile_retry_delay(failure_count: u8) -> Duration {
         )
         .min(TILE_ERROR_RETRY_MAX)
 }
-
-#[cfg(any(target_os = "android", target_arch = "wasm32"))]
-const MAX_TILE_PACKS_PER_FRAME: usize = 3;
-
-#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-const MAX_TILE_PACKS_PER_FRAME: usize = 8;
 
 /// Provider of tlies for a [`RusterTileLayer`](super::RasterTileLayer).
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]

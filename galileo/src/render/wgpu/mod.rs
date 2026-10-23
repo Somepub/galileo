@@ -16,8 +16,8 @@ use web_time::Duration;
 use wgpu::util::DeviceExt;
 use wgpu::{
     Adapter, BindGroup, Buffer, BufferAddress, BufferDescriptor, BufferUsages,
-    COPY_BYTES_PER_ROW_ALIGNMENT, CurrentSurfaceTexture, Device, Extent3d, Origin3d, Queue,
-    RenderPassDepthStencilAttachment, StoreOp, Surface, SurfaceConfiguration, SurfaceStatus,
+    COPY_BYTES_PER_ROW_ALIGNMENT, CurrentSurfaceTexture, Device, Extent3d, Origin3d, QuerySet,
+    Queue, RenderPassDepthStencilAttachment, StoreOp, Surface, SurfaceConfiguration, SurfaceStatus,
     SurfaceTexture, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture,
     TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
     TextureViewDescriptor, WasmNotSendSync,
@@ -51,6 +51,68 @@ struct TextureCacheEntry {
     texture: Arc<WgpuTexture>,
 }
 
+impl GpuTiming {
+    fn new(device: &Device, queue: &Queue) -> Option<Self> {
+        let required =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        if !device.features().contains(required) {
+            return None;
+        }
+
+        Some(Self {
+            query_set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("Felrax map timestamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            resolve_buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Felrax map timestamp resolve"),
+                size: 16,
+                usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            readback_buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Felrax map timestamp readback"),
+                size: 16,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            timestamp_period_ns: queue.get_timestamp_period(),
+            readback_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_render_ms: Arc::new(Mutex::new(None)),
+            sample_count: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    fn map_sample(&self) {
+        let readback_buffer = self.readback_buffer.clone();
+        let mapped_readback_buffer = self.readback_buffer.clone();
+        let readback_in_flight = self.readback_in_flight.clone();
+        let last_render_ms = self.last_render_ms.clone();
+        let sample_count = self.sample_count.clone();
+        let timestamp_period_ns = self.timestamp_period_ns;
+        readback_buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                if result.is_ok() {
+                    let data = mapped_readback_buffer.slice(..).get_mapped_range();
+                    let start = u64::from_ne_bytes(data[0..8].try_into().unwrap());
+                    let end = u64::from_ne_bytes(data[8..16].try_into().unwrap());
+                    let elapsed_ms = end.wrapping_sub(start) as f64
+                        * f64::from(timestamp_period_ns)
+                        / 1_000_000.0;
+                    if elapsed_ms.is_finite() && elapsed_ms <= 60_000.0 {
+                        *last_render_ms.lock() = Some(elapsed_ms);
+                        sample_count.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                    drop(data);
+                    mapped_readback_buffer.unmap();
+                }
+                readback_in_flight.store(false, AtomicOrdering::Release);
+            });
+    }
+}
+
 pub(super) struct WgpuTexture {
     pub(super) bind_group: Arc<BindGroup>,
     byte_size: u64,
@@ -81,6 +143,8 @@ pub struct WgpuRendererStats {
     pub gpu_image_bytes: u64,
     pub packed_bundles: usize,
     pub packed_buffer_bytes: u64,
+    pub map_gpu_render_ms: Option<f64>,
+    pub map_gpu_sample_count: u64,
 }
 
 static LIVE_PACKED_BUNDLES: AtomicUsize = AtomicUsize::new(0);
@@ -96,6 +160,20 @@ pub struct WgpuRenderer {
     textures: Mutex<TexturesMap>,
     horizon_options: Option<HorizonOptions>,
     antialiasing: bool,
+    image_hashes: Mutex<HashMap<usize, (Weak<DecodedImage>, u64)>>,
+    texture_trim_counter: AtomicUsize,
+    gpu_timing: Option<Mutex<GpuTiming>>,
+    gpu_timing_frame_counter: AtomicUsize,
+}
+
+struct GpuTiming {
+    query_set: QuerySet,
+    resolve_buffer: Buffer,
+    readback_buffer: Buffer,
+    timestamp_period_ns: f32,
+    readback_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    last_render_ms: Arc<Mutex<Option<f64>>>,
+    sample_count: Arc<AtomicU64>,
 }
 
 struct RendererTargets {
@@ -186,6 +264,7 @@ impl WgpuRenderer {
             .ok()?;
 
         let (device, queue) = Self::create_device(&adapter).await;
+        let gpu_timing = GpuTiming::new(&device, &queue).map(Mutex::new);
 
         Some(Self {
             device,
@@ -195,6 +274,10 @@ impl WgpuRenderer {
             textures: Default::default(),
             horizon_options: Some(HorizonOptions::default()),
             antialiasing: true,
+            image_hashes: Mutex::new(HashMap::default()),
+            texture_trim_counter: AtomicUsize::new(0),
+            gpu_timing,
+            gpu_timing_frame_counter: AtomicUsize::new(0),
         })
     }
 
@@ -378,6 +461,7 @@ impl WgpuRenderer {
         config: SurfaceConfiguration,
     ) -> Self {
         let render_target = RenderTarget::Surface { surface, config };
+        let gpu_timing = GpuTiming::new(&device, &queue).map(Mutex::new);
         let mut renderer = Self {
             device,
             queue,
@@ -386,6 +470,10 @@ impl WgpuRenderer {
             textures: Default::default(),
             horizon_options: Some(HorizonOptions::default()),
             antialiasing: true,
+            image_hashes: Mutex::new(HashMap::default()),
+            texture_trim_counter: AtomicUsize::new(0),
+            gpu_timing,
+            gpu_timing_frame_counter: AtomicUsize::new(0),
         };
         renderer.init_renderer_targets(render_target);
 
@@ -405,6 +493,7 @@ impl WgpuRenderer {
         size: Size<u32>,
         antialiasing: bool,
     ) -> Self {
+        let gpu_timing = GpuTiming::new(&device, &queue).map(Mutex::new);
         let mut renderer = Self {
             device,
             queue,
@@ -413,6 +502,10 @@ impl WgpuRenderer {
             textures: Default::default(),
             horizon_options: Some(HorizonOptions::default()),
             antialiasing,
+            image_hashes: Mutex::new(HashMap::default()),
+            texture_trim_counter: AtomicUsize::new(0),
+            gpu_timing,
+            gpu_timing_frame_counter: AtomicUsize::new(0),
         };
 
         renderer.init_target_texture(size);
@@ -475,9 +568,16 @@ impl WgpuRenderer {
     }
 
     async fn create_device(adapter: &Adapter) -> (Device, Queue) {
+        let timestamp_features =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let required_features = if adapter.features().contains(timestamp_features) {
+            timestamp_features
+        } else {
+            wgpu::Features::empty()
+        };
         adapter
             .request_device(&wgpu::DeviceDescriptor {
-                required_features: wgpu::Features::empty(),
+                required_features,
                 required_limits: if cfg!(any(target_arch = "wasm32", target_os = "android")) {
                     wgpu::Limits {
                         max_texture_dimension_2d: 4096,
@@ -757,58 +857,92 @@ impl WgpuRenderer {
     }
 
     /// Renders the map to the given texture.
-    pub fn render_to_texture_view(&self, map: &Map, view: &TextureView) {
-        self.trim_textures();
-
-        if let Some(renderer_targets) = &self.renderer_targets {
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Render Encoder"),
-                });
-
-            {
-                let background = self.background.to_f32_array();
-                let (target, resolve_target) = if self.antialiasing {
-                    (
-                        renderer_targets
-                            .multisampling_view
-                            .as_ref()
-                            .expect("multisampling target missing while antialiasing is enabled"),
-                        Some(view),
-                    )
-                } else {
-                    (view, None)
-                };
-                let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Render Pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target,
-                        depth_slice: None,
-                        resolve_target,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: background[0] as f64,
-                                g: background[1] as f64,
-                                b: background[2] as f64,
-                                a: background[3] as f64,
-                            }),
-                            store: StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-            }
-
-            self.queue.submit(std::iter::once(encoder.finish()));
-        } else {
-            return;
+    pub fn render_to_texture_view(&self, map: &Map, view: &TextureView) -> bool {
+        if self
+            .texture_trim_counter
+            .fetch_add(1, AtomicOrdering::Relaxed)
+            % 32
+            == 0
+        {
+            self.trim_textures();
         }
 
-        self.render_map(map, view);
+        let Some(renderer_targets) = &self.renderer_targets else {
+            return false;
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Render Encoder"),
+            });
+        let mut gpu_timing = self.gpu_timing.as_ref().map(|timing| timing.lock());
+        let timing_sample = if let Some(timing) = &mut gpu_timing {
+            let frame = self
+                .gpu_timing_frame_counter
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            if frame % 8 == 0 && !timing.readback_in_flight.swap(true, AtomicOrdering::AcqRel) {
+                encoder.write_timestamp(&timing.query_set, 0);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let background = self.background.to_f32_array();
+        let (target, resolve_target) = if self.antialiasing {
+            (
+                renderer_targets
+                    .multisampling_view
+                    .as_ref()
+                    .expect("multisampling target missing while antialiasing is enabled"),
+                Some(view),
+            )
+        } else {
+            (view, None)
+        };
+        let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Render Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: background[0] as f64,
+                        g: background[1] as f64,
+                        b: background[2] as f64,
+                        a: background[3] as f64,
+                    }),
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        self.render_map(map, view, renderer_targets, &mut encoder);
+        if timing_sample && let Some(timing) = &mut gpu_timing {
+            encoder.write_timestamp(&timing.query_set, 1);
+            encoder.resolve_query_set(&timing.query_set, 0..2, &timing.resolve_buffer, 0);
+            encoder.copy_buffer_to_buffer(
+                &timing.resolve_buffer,
+                0,
+                &timing.readback_buffer,
+                0,
+                16,
+            );
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+        if timing_sample && let Some(timing) = &mut gpu_timing {
+            timing.map_sample();
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
+        true
     }
 
     /// Renders the map.
@@ -827,13 +961,17 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    fn render_map(&self, map: &Map, texture_view: &TextureView) {
+    fn render_map(
+        &self,
+        map: &Map,
+        texture_view: &TextureView,
+        renderer_targets: &RendererTargets,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
         let view = map.view();
-        let Some(renderer_targets) = &self.renderer_targets else {
-            return;
-        };
 
-        let Some(mut canvas) = WgpuCanvas::new(self, renderer_targets, texture_view, view.clone())
+        let Some(mut canvas) =
+            WgpuCanvas::new(self, renderer_targets, texture_view, view.clone(), encoder)
         else {
             log::warn!("Layer cannot be rendered to the map view.");
             return;
@@ -848,7 +986,8 @@ impl WgpuRenderer {
             map.redraw();
         }
 
-        self.draw_horizon(view, renderer_targets, texture_view);
+        drop(canvas);
+        self.draw_horizon(view, renderer_targets, texture_view, encoder);
     }
 
     /// Returns options of the horizon effect used by the renderer.
@@ -878,16 +1017,11 @@ impl WgpuRenderer {
         view: &MapView,
         renderer_targets: &RendererTargets,
         texture_view: &TextureView,
+        encoder: &mut wgpu::CommandEncoder,
     ) {
         let Some(pipeline) = &renderer_targets.horizon_effect else {
             return;
         };
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Render Encoder"),
-            });
 
         {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -920,8 +1054,6 @@ impl WgpuRenderer {
             renderer_targets.pipelines.set_bindings(&mut render_pass);
             pipeline.render(view, &self.queue, &mut render_pass, 0);
         }
-
-        self.queue.submit(std::iter::once(encoder.finish()));
     }
 
     /// Returns the size of the rendering area.
@@ -944,12 +1076,17 @@ impl WgpuRenderer {
             entry.images.retain(|image| image.strong_count() > 0);
             !entry.images.is_empty()
         });
-        let removed = before.saturating_sub(textures.len());
+        let remaining = textures.len();
+        drop(textures);
+        self.image_hashes
+            .lock()
+            .retain(|_, (image, _)| image.strong_count() > 0);
+        let removed = before.saturating_sub(remaining);
         if removed > 0 {
             log::trace!(
                 "GPU texture cache trimmed removed={} remaining={}",
                 removed,
-                textures.len()
+                remaining
             );
         }
     }
@@ -974,6 +1111,17 @@ impl WgpuRenderer {
             })
             .unwrap_or_default();
         let gpu_image_bytes = LIVE_GPU_IMAGE_BYTES.load(AtomicOrdering::Relaxed);
+        let (map_gpu_render_ms, map_gpu_sample_count) = self
+            .gpu_timing
+            .as_ref()
+            .map(|timing| {
+                let timing = timing.lock();
+                (
+                    *timing.last_render_ms.lock(),
+                    timing.sample_count.load(AtomicOrdering::Relaxed),
+                )
+            })
+            .unwrap_or_default();
         WgpuRendererStats {
             texture_entries: textures.len(),
             live_texture_entries: textures
@@ -984,13 +1132,30 @@ impl WgpuRenderer {
             gpu_image_bytes,
             packed_bundles: LIVE_PACKED_BUNDLES.load(AtomicOrdering::Relaxed),
             packed_buffer_bytes: LIVE_PACKED_BUFFER_BYTES.load(AtomicOrdering::Relaxed),
+            map_gpu_render_ms,
+            map_gpu_sample_count,
         }
     }
 
     fn get_or_create_image_texture(&self, image: &Arc<DecodedImage>) -> Arc<WgpuTexture> {
-        let mut hasher = ahash::AHasher::default();
-        image.hash(&mut hasher);
-        let hash = hasher.finish();
+        let image_ptr = Arc::as_ptr(image) as usize;
+        let image_weak = Arc::downgrade(image);
+        let cached_hash = {
+            self.image_hashes
+                .lock()
+                .get(&image_ptr)
+                .filter(|(known_image, _)| Weak::ptr_eq(known_image, &image_weak))
+                .map(|(_, hash)| *hash)
+        };
+        let hash = cached_hash.unwrap_or_else(|| {
+            let mut hasher = ahash::AHasher::default();
+            image.hash(&mut hasher);
+            let hash = hasher.finish();
+            self.image_hashes
+                .lock()
+                .insert(image_ptr, (image_weak.clone(), hash));
+            hash
+        });
 
         let mut textures = self.textures.lock();
         if let Some(entry) = textures.get_mut(&hash) {
@@ -1029,6 +1194,9 @@ struct WgpuCanvas<'a> {
     renderer_targets: &'a RendererTargets,
     view: &'a TextureView,
     map_view: MapView,
+    encoder: &'a mut wgpu::CommandEncoder,
+    display_instances: Vec<DisplayInstance>,
+    screen_instances: Vec<DisplayInstance>,
 
     screen_sets: Vec<(Arc<Mutex<WgpuScreenSet>>, f32, Vector2<f32>)>,
 }
@@ -1039,6 +1207,7 @@ impl<'a> WgpuCanvas<'a> {
         renderer_targets: &'a RendererTargets,
         view: &'a TextureView,
         map_view: MapView,
+        encoder: &'a mut wgpu::CommandEncoder,
     ) -> Option<Self> {
         let rotation_mtx = Rotation3::new(Vector3::new(
             map_view.rotation_x(),
@@ -1066,6 +1235,9 @@ impl<'a> WgpuCanvas<'a> {
             renderer_targets,
             view,
             map_view,
+            encoder,
+            display_instances: Vec::new(),
+            screen_instances: Vec::new(),
             screen_sets: vec![],
         })
     }
@@ -1093,13 +1265,6 @@ impl Canvas for WgpuCanvas<'_> {
         let options = RenderOptions {
             antialias: options.antialias && self.renderer.antialiasing,
         };
-        let mut encoder =
-            self.renderer
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Render Encoder"),
-                });
-
         {
             let (view, resolve_target, depth_view) = if options.antialias {
                 (
@@ -1117,7 +1282,7 @@ impl Canvas for WgpuCanvas<'_> {
                 (self.view, None, &self.renderer_targets.stencil_view)
             };
 
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -1144,17 +1309,15 @@ impl Canvas for WgpuCanvas<'_> {
                 multiview_mask: None,
             });
 
-            let display_instances: Vec<_> = bundles
-                .iter()
-                .map(
-                    |BundleToDraw {
-                         opacity, offset, ..
-                     }| DisplayInstance {
-                        opacity: *opacity,
-                        offset: [offset.dx(), offset.dy(), 0.0],
-                    },
-                )
-                .collect();
+            self.display_instances.clear();
+            self.display_instances.extend(bundles.iter().map(
+                |BundleToDraw {
+                     opacity, offset, ..
+                 }| DisplayInstance {
+                    opacity: *opacity,
+                    offset: [offset.dx(), offset.dy(), 0.0],
+                },
+            ));
 
             let display_buffer =
                 self.renderer
@@ -1162,7 +1325,7 @@ impl Canvas for WgpuCanvas<'_> {
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: None,
                         usage: wgpu::BufferUsages::VERTEX,
-                        contents: bytemuck::cast_slice(&display_instances),
+                        contents: bytemuck::cast_slice(&self.display_instances),
                     });
             render_pass.set_vertex_buffer(1, display_buffer.slice(..));
 
@@ -1190,10 +1353,6 @@ impl Canvas for WgpuCanvas<'_> {
                 }
             }
         }
-
-        self.renderer
-            .queue
-            .submit(std::iter::once(encoder.finish()));
     }
 
     fn draw_screen_sets(&mut self) -> bool {
@@ -1250,6 +1409,10 @@ impl Canvas for WgpuCanvas<'_> {
 
         let now = web_time::Instant::now();
         let mut displayed: Vec<Rect<f32>> = vec![];
+        let mut overlap_grid = HashMap::<(i32, i32), Vec<usize>>::default();
+        let mut large_overlaps = Vec::new();
+        let mut overlap_marks = Vec::new();
+        let mut overlap_generation = 0_u32;
         let mut filtered_sets: Vec<_> = sets
             .into_iter()
             .filter_map(|(mut set, anchor, offset, order)| {
@@ -1263,7 +1426,16 @@ impl Canvas for WgpuCanvas<'_> {
 
                 let set_bbox = set.bbox.shift(dx as f32, dy as f32);
 
-                if set.hide_on_overlay && displayed.iter().any(|bbox| bbox.intersects(set_bbox)) {
+                if set.hide_on_overlay
+                    && screen_set_overlaps(
+                        set_bbox,
+                        &displayed,
+                        &overlap_grid,
+                        &large_overlaps,
+                        &mut overlap_marks,
+                        &mut overlap_generation,
+                    )
+                {
                     // Hiding the set
                     match set.state {
                         RenderSetState::Hidden => None,
@@ -1286,7 +1458,10 @@ impl Canvas for WgpuCanvas<'_> {
                     }
                 } else {
                     // Showing the set
+                    let index = displayed.len();
                     displayed.push(set_bbox);
+                    overlap_marks.push(0);
+                    add_screen_set_to_grid(set_bbox, index, &mut overlap_grid, &mut large_overlaps);
 
                     match set.state {
                         RenderSetState::Hidden => {
@@ -1315,13 +1490,6 @@ impl Canvas for WgpuCanvas<'_> {
         });
 
         let mut is_animating = false;
-        let mut encoder =
-            self.renderer
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Render Encoder"),
-                });
-
         {
             let (view, resolve_target, depth_view) = if self.renderer.antialiasing {
                 (
@@ -1339,7 +1507,7 @@ impl Canvas for WgpuCanvas<'_> {
                 (self.view, None, &self.renderer_targets.stencil_view)
             };
 
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -1366,9 +1534,9 @@ impl Canvas for WgpuCanvas<'_> {
                 multiview_mask: None,
             });
 
-            let instances: Vec<DisplayInstance> = filtered_sets
-                .iter_mut()
-                .map(|(set, offset, _, _)| {
+            self.screen_instances.clear();
+            self.screen_instances
+                .extend(filtered_sets.iter_mut().map(|(set, offset, _, _)| {
                     let opacity = match set.state {
                         RenderSetState::Hidden => 0.0,
                         RenderSetState::FadingIn { start_time } => {
@@ -1418,8 +1586,7 @@ impl Canvas for WgpuCanvas<'_> {
                         opacity,
                         offset: anchor,
                     }
-                })
-                .collect();
+                }));
 
             let display_buffer =
                 self.renderer
@@ -1427,7 +1594,7 @@ impl Canvas for WgpuCanvas<'_> {
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: None,
                         usage: wgpu::BufferUsages::VERTEX,
-                        contents: bytemuck::cast_slice(&instances),
+                        contents: bytemuck::cast_slice(&self.screen_instances),
                     });
 
             render_pass.set_vertex_buffer(1, display_buffer.slice(..));
@@ -1442,12 +1609,90 @@ impl Canvas for WgpuCanvas<'_> {
             }
         }
 
-        self.renderer
-            .queue
-            .submit(std::iter::once(encoder.finish()));
-
         is_animating
     }
+}
+
+fn screen_set_overlaps(
+    bbox: Rect<f32>,
+    displayed: &[Rect<f32>],
+    grid: &HashMap<(i32, i32), Vec<usize>>,
+    large: &[usize],
+    marks: &mut Vec<u32>,
+    generation: &mut u32,
+) -> bool {
+    if large.iter().any(|index| displayed[*index].intersects(bbox)) {
+        return true;
+    }
+
+    let Some((min_x, min_y, max_x, max_y)) = screen_set_grid_bounds(bbox) else {
+        return displayed.iter().any(|previous| previous.intersects(bbox));
+    };
+    if screen_set_grid_too_large(min_x, min_y, max_x, max_y) {
+        return displayed.iter().any(|previous| previous.intersects(bbox));
+    }
+
+    *generation = generation.wrapping_add(1);
+    if *generation == 0 {
+        marks.fill(0);
+        *generation = 1;
+    }
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            if let Some(indices) = grid.get(&(x, y)) {
+                for index in indices {
+                    if marks[*index] != *generation {
+                        marks[*index] = *generation;
+                        if displayed[*index].intersects(bbox) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn add_screen_set_to_grid(
+    bbox: Rect<f32>,
+    index: usize,
+    grid: &mut HashMap<(i32, i32), Vec<usize>>,
+    large: &mut Vec<usize>,
+) {
+    let Some((min_x, min_y, max_x, max_y)) = screen_set_grid_bounds(bbox) else {
+        large.push(index);
+        return;
+    };
+    if screen_set_grid_too_large(min_x, min_y, max_x, max_y) {
+        large.push(index);
+        return;
+    }
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            grid.entry((x, y)).or_default().push(index);
+        }
+    }
+}
+
+fn screen_set_grid_bounds(bbox: Rect<f32>) -> Option<(i32, i32, i32, i32)> {
+    let bounds = [bbox.x_min(), bbox.y_min(), bbox.x_max(), bbox.y_max()];
+    if bounds.iter().any(|bound| !bound.is_finite()) {
+        return None;
+    }
+    let cell = |value: f32| (value / 64.0).floor() as i32;
+    Some((
+        cell(bbox.x_min()),
+        cell(bbox.y_min()),
+        cell(bbox.x_max()),
+        cell(bbox.y_max()),
+    ))
+}
+
+fn screen_set_grid_too_large(min_x: i32, min_y: i32, max_x: i32, max_y: i32) -> bool {
+    let columns = i64::from(max_x) - i64::from(min_x) + 1;
+    let rows = i64::from(max_y) - i64::from(min_y) + 1;
+    columns > 64 || rows > 64 || columns.saturating_mul(rows) > 64
 }
 
 struct WgpuPackedBundle {

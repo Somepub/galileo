@@ -131,19 +131,16 @@ impl<'a> EguiMap<'a> {
     pub fn show_ui(&mut self, ui: &mut Ui) {
         self.state.render(ui);
 
-        let updated_view = {
-            let map = self.state.map.read();
-            map.view().clone()
-        };
+        if let Some(updated_view) = self.state.map.try_read().map(|map| map.view().clone()) {
+            if let Some(resolution) = &mut self.resolution {
+                **resolution = updated_view.resolution();
+            }
 
-        if let Some(resolution) = &mut self.resolution {
-            **resolution = updated_view.resolution();
-        }
-
-        if let Some(position) = &mut self.position
-            && let Some(view_position) = updated_view.position()
-        {
-            **position = view_position;
+            if let Some(position) = &mut self.position
+                && let Some(view_position) = updated_view.position()
+            {
+                **position = view_position;
+            }
         }
     }
 }
@@ -158,7 +155,9 @@ pub struct EguiMapState {
     texture_view: TextureView,
     event_processor: EventProcessor,
     messenger: MapStateMessenger,
+    pending_events: Vec<egui::Event>,
     map_ready: bool,
+    map_redraw_count: u64,
     last_physical_size: Option<[u32; 2]>,
     pending_physical_size: Option<[u32; 2]>,
     pending_size_streak: u8,
@@ -311,7 +310,9 @@ impl EguiMapState {
             texture_view: texture,
             event_processor,
             messenger,
+            pending_events: Vec::new(),
             map_ready: true,
+            map_redraw_count: 0,
             last_physical_size: Some([renderer_size.width(), renderer_size.height()]),
             pending_physical_size: None,
             pending_size_streak: 0,
@@ -326,6 +327,11 @@ impl EguiMapState {
         if let Some(map) = self.map.try_read() {
             map.redraw();
         }
+    }
+
+    #[allow(missing_docs)]
+    pub fn map_redraw_count(&self) -> u64 {
+        self.map_redraw_count
     }
 
     /// Renders the map into UI.
@@ -410,6 +416,7 @@ impl EguiMapState {
             || self.event_processor.is_pointer_down()
             || self.event_processor.has_active_touches()
             || response.contains_pointer()
+            || !self.pending_events.is_empty()
         {
             let wants_kb = ui.ctx().egui_wants_keyboard_input();
 
@@ -469,17 +476,20 @@ impl EguiMapState {
                     .collect::<Vec<_>>()
             });
 
-            if !events.is_empty() {
+            append_pending_events(&mut self.pending_events, events);
+
+            if !self.pending_events.is_empty() {
+                let events = std::mem::take(&mut self.pending_events);
                 if let Some(mut map) = map_handle.try_write() {
                     self.process_events(&mut map, &events, [-rect.left(), -rect.top()]);
                 } else {
+                    self.pending_events = events;
                     ui.ctx().request_repaint();
                 }
             }
         }
 
         if let Some(mut map) = map_handle.try_write() {
-
             map.animate();
 
             let view_size_lost = size_usable && map.view().size().is_zero();
@@ -716,8 +726,12 @@ impl EguiMapState {
     fn draw(&mut self, map: &Map) {
         log::trace!("Redrawing the map");
         map.load_layers();
-        self.renderer
-            .render_to_texture_view(map, &self.texture_view);
+        if self
+            .renderer
+            .render_to_texture_view(map, &self.texture_view)
+        {
+            self.map_redraw_count = self.map_redraw_count.saturating_add(1);
+        }
     }
 
     fn process_events(&mut self, map: &mut Map, events: &[Event], offset: [f32; 2]) {
@@ -954,6 +968,20 @@ impl EguiMapState {
             }
 
             _ => None,
+        }
+    }
+}
+
+fn append_pending_events(pending: &mut Vec<egui::Event>, events: Vec<egui::Event>) {
+    for event in events {
+        if let egui::Event::PointerMoved(position) = event {
+            if let Some(egui::Event::PointerMoved(last_position)) = pending.last_mut() {
+                *last_position = position;
+            } else {
+                pending.push(egui::Event::PointerMoved(position));
+            }
+        } else {
+            pending.push(event);
         }
     }
 }
