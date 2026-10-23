@@ -398,6 +398,10 @@ impl EguiMapState {
                     self.last_physical_size = Some(new_size);
                     true
                 } else {
+                    if changed {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(16));
+                    }
                     false
                 }
             }
