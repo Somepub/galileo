@@ -9,7 +9,8 @@ use egui::{Event, Image, ImageSource, Sense, TextureId, Ui, Vec2};
 use egui_wgpu::RenderState;
 use egui_wgpu::wgpu::{FilterMode, TextureView};
 use galileo::control::{
-    EventProcessor, MapController, MouseButton, RawUserEvent, TouchEvent, UserEventHandler,
+    EventProcessor, MapController, MapControllerConfiguration, MouseButton, RawUserEvent,
+    TouchEvent, UserEventHandler,
 };
 use galileo::galileo_types::cartesian::{Point2, Size};
 use galileo::galileo_types::geo::impls::GeoPoint2d;
@@ -299,7 +300,15 @@ impl EguiMapState {
         for handler in handlers {
             event_processor.add_handler_boxed(handler);
         }
-        event_processor.add_handler(MapController::default());
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+        let map_controller = MapController::new(
+            MapControllerConfiguration::default()
+                .with_zoom_speed(0.25)
+                .with_zoom_duration(std::time::Duration::from_millis(120)),
+        );
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+        let map_controller = MapController::default();
+        event_processor.add_handler(map_controller);
 
         Self {
             map,
@@ -923,8 +932,12 @@ impl EguiMapState {
                 Self::local_pointer_position(*position, offset),
             )),
             #[cfg(not(target_arch = "wasm32"))]
-            Event::MouseWheel { delta, .. } => {
-                let zoom = delta[1] as f64;
+            Event::MouseWheel { delta, unit, .. } => {
+                let zoom = match unit {
+                    egui::MouseWheelUnit::Point => delta[1] as f64 / 40.0,
+                    egui::MouseWheelUnit::Line => delta[1] as f64,
+                    egui::MouseWheelUnit::Page => delta[1] as f64 * 3.0,
+                };
 
                 if zoom.abs() < 0.0001 {
                     return None;

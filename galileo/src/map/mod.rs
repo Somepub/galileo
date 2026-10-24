@@ -87,6 +87,7 @@ impl Map {
 
     /// Changes the view of the map to the given one.
     pub fn set_view(&mut self, view: MapView) {
+        self.animation = None;
         self.view = view;
 
         if let Some(messenger) = &self.messenger {
