@@ -9,9 +9,10 @@ use egui::{Event, Image, ImageSource, Sense, TextureId, Ui, Vec2};
 use egui_wgpu::RenderState;
 use egui_wgpu::wgpu::{FilterMode, TextureView};
 use galileo::control::{
-    EventProcessor, MapController, MapControllerConfiguration, MouseButton, RawUserEvent,
-    TouchEvent, UserEventHandler,
+    EventProcessor, MapController, MouseButton, RawUserEvent, TouchEvent, UserEventHandler,
 };
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+use galileo::control::MapControllerConfiguration;
 use galileo::galileo_types::cartesian::{Point2, Size};
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::layer::attribution::Attribution;
@@ -554,12 +555,25 @@ impl EguiMapState {
         }
 
         let renderer_size = self.renderer.size().cast::<f32>();
+        let texture_aspect = renderer_size.width() / renderer_size.height().max(1.0);
+        let rect_aspect = rect.width() / rect.height().max(1.0);
+        let map_rect =
+            if cfg!(target_os = "android") && (texture_aspect - rect_aspect).abs() > 0.005 {
+                let size = if texture_aspect > rect_aspect {
+                    Vec2::new(rect.width(), rect.width() / texture_aspect)
+                } else {
+                    Vec2::new(rect.height() * texture_aspect, rect.height())
+                };
+                egui::Rect::from_center_size(rect.center(), size)
+            } else {
+                rect
+            };
 
         Image::new(ImageSource::Texture(SizedTexture::new(
             self.texture_id,
             Vec2::new(renderer_size.width(), renderer_size.height()),
         )))
-        .paint_at(ui, rect);
+        .paint_at(ui, map_rect);
     }
 
     fn collect_attributions(&self, map: &Map) -> Option<Vec<Attribution>> {
