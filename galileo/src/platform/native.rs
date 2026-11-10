@@ -22,7 +22,18 @@ pub struct NativePlatformService {
 #[async_trait]
 impl PlatformService for NativePlatformService {
     fn new() -> Self {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS provider has no supported protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let http_client = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
             .user_agent("galileo/0.1")
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))

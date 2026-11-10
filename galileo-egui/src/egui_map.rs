@@ -8,11 +8,11 @@ use egui::load::SizedTexture;
 use egui::{Event, Image, ImageSource, Sense, TextureId, Ui, Vec2};
 use egui_wgpu::RenderState;
 use egui_wgpu::wgpu::{FilterMode, TextureView};
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+use galileo::control::MapControllerConfiguration;
 use galileo::control::{
     EventProcessor, MapController, MouseButton, RawUserEvent, TouchEvent, UserEventHandler,
 };
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
-use galileo::control::MapControllerConfiguration;
 use galileo::galileo_types::cartesian::{Point2, Size};
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::layer::attribution::Attribution;
@@ -405,7 +405,6 @@ impl EguiMapState {
                 let changed = self.last_physical_size != Some(new_size);
 
                 if stable && changed {
-                    self.last_physical_size = Some(new_size);
                     true
                 } else {
                     if changed {
@@ -508,7 +507,8 @@ impl EguiMapState {
 
             let view_size_lost = size_usable && map.view().size().is_zero();
 
-            if needs_resize || view_size_lost {
+            let dpi_changed = map.view().dpi_scale_factor() != pixels_per_point;
+            if needs_resize || view_size_lost || (size_usable && dpi_changed) {
                 self.map_ready = true;
 
                 // This is the expensive call that:
@@ -721,6 +721,7 @@ impl EguiMapState {
         }
 
         self.renderer.resize(physical_size);
+        self.last_physical_size = Some([physical_size.width(), physical_size.height()]);
 
         let texture = self
             .renderer
@@ -1120,3 +1121,9 @@ mod tests {
         });
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<EguiMapState>();
+};

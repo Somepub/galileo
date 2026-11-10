@@ -578,6 +578,24 @@ fn schedule_tile_retry(messenger: Arc<dyn Messenger>, retry_after: std::time::Du
     });
 }
 
+#[cfg(target_arch = "wasm32")]
+fn schedule_tile_retry(messenger: Arc<dyn Messenger>, retry_after: std::time::Duration) {
+    use wasm_bindgen::JsCast;
+    let Some(window) = web_sys::window() else {
+        log::warn!("Cannot schedule raster tile retry without a browser window");
+        return;
+    };
+    let callback = wasm_bindgen::closure::Closure::once(move || messenger.request_redraw());
+    let delay = retry_after.as_millis().min(i32::MAX as u128) as i32;
+    match window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        delay,
+    ) {
+        Ok(_) => callback.forget(),
+        Err(error) => log::warn!("Cannot schedule raster tile retry: {error:?}"),
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
