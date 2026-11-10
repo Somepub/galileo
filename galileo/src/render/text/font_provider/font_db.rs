@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use fontdb::{Database, Family, Query, Source};
+use fontdb::{Database, Family, Query};
 use parking_lot::Mutex;
 
 use super::FontProvider;
@@ -34,15 +34,7 @@ impl FontProvider for FontdbFontProvider {
 
         let db = self.db.lock();
         let id = db.query(&query)?;
-        let (source, index) = db.face_source(id)?;
-
-        match source {
-            Source::Binary(data) => Some((Arc::new((*data).as_ref().to_vec()), index)),
-
-            Source::SharedFile(_, data) => Some((Arc::new((*data).as_ref().to_vec()), index)),
-
-            Source::File(_) => None,
-        }
+        db.with_face_data(id, |data, index| (Arc::new(data.to_vec()), index))
     }
 
     fn load_fonts_folder(&self, _path: std::path::PathBuf) {

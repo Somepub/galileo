@@ -95,7 +95,10 @@ impl GpuTiming {
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
                 if result.is_ok() {
-                    let data = mapped_readback_buffer.slice(..).get_mapped_range();
+                    let Ok(data) = mapped_readback_buffer.slice(..).get_mapped_range() else {
+                        readback_in_flight.store(false, AtomicOrdering::Release);
+                        return;
+                    };
                     let start = u64::from_ne_bytes(data[0..8].try_into().unwrap());
                     let end = u64::from_ne_bytes(data[8..16].try_into().unwrap());
                     let elapsed_ms = end.wrapping_sub(start) as f64
@@ -206,9 +209,9 @@ impl RenderTargetTexture<'_> {
         }
     }
 
-    fn present(self) {
+    fn present(self, queue: &Queue) {
         match self {
-            RenderTargetTexture::Surface(t) => t.present(),
+            RenderTargetTexture::Surface(t) => queue.present(t),
             RenderTargetTexture::Texture(_) => {}
         }
     }
@@ -259,6 +262,7 @@ impl WgpuRenderer {
                 power_preference: wgpu::PowerPreference::default(),
                 compatible_surface: None,
                 force_fallback_adapter: false,
+                apply_limit_buckets: true,
             })
             .await
             .ok()?;
@@ -428,6 +432,7 @@ impl WgpuRenderer {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
+                apply_limit_buckets: true,
             })
             .await
             .ok()?;
@@ -450,6 +455,7 @@ impl WgpuRenderer {
             desired_maximum_frame_latency: 2,
             alpha_mode: surface_caps.alpha_modes[0],
             view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::Auto,
         }
     }
 
@@ -824,14 +830,8 @@ impl WgpuRenderer {
             }
         }
 
-        let data = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            buffer_slice.get_mapped_range()
-        })) {
-            Ok(data) => data,
-            Err(_) => {
-                log::warn!("GPU readback buffer became invalid while reading");
-                return Err(SurfaceStatus::Lost);
-            }
+        let Ok(data) = buffer_slice.get_mapped_range() else {
+            return Err(SurfaceStatus::Lost);
         };
         let mut pixels = vec![
             0u8;
@@ -956,7 +956,7 @@ impl WgpuRenderer {
 
         self.render_to_texture_view(map, &view);
 
-        texture.present();
+        texture.present(&self.queue);
 
         Ok(())
     }

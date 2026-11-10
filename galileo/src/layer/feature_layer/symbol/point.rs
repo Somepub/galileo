@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn image_symbol_from_file() {
         let symbol = ImagePointSymbol::from_path(
-            "examples/data/pin-yellow.png",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pin-yellow.png"),
             Vector2::new(0.5, 1.0),
             1.0,
         )

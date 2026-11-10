@@ -657,6 +657,7 @@ impl RasterTileProvider {
                 };
                 let images = self.tile_images.lock();
                 let Some(image) = images.get(&TileIndex::from(*index)) else {
+                    tiles.remove(index);
                     continue;
                 };
                 (image, tile_bbox)
@@ -709,6 +710,34 @@ impl TileProvider<()> for RasterTileProvider {
 mod tests {
     use super::*;
     use crate::tile_schema::TileSchemaBuilder;
+
+    #[test]
+    fn evicted_decoded_image_can_be_loaded_again() {
+        struct CanvasWithoutImages;
+        impl Canvas for CanvasWithoutImages {
+            fn size(&self) -> galileo_types::cartesian::Size {
+                galileo_types::cartesian::Size::new(256.0, 256.0)
+            }
+            fn pack_bundle(&self, _: &RenderBundle) -> Box<dyn PackedBundle> {
+                panic!("an evicted image must not be packed");
+            }
+            fn draw_bundles(
+                &mut self,
+                _: &[crate::render::BundleToDraw<'_>],
+                _: crate::render::RenderOptions,
+            ) {
+            }
+            fn draw_screen_sets(&mut self) -> bool {
+                false
+            }
+        }
+        let schema = TileSchemaBuilder::web_mercator(0..=3).build().unwrap();
+        let provider = RasterTileProvider::new(schema, None);
+        let index = WrappingTileIndex::new(1, 1, 2);
+        provider.tile_cache.lock().insert(index, TileState::Loaded);
+        provider.pack_tiles(&[index], &CanvasWithoutImages);
+        assert!(provider.begin_load(index, true).is_some());
+    }
 
     #[test]
     fn active_tile_requests_are_deduplicated_and_generation_safe() {
