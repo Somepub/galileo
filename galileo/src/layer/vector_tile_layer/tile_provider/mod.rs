@@ -104,7 +104,13 @@ impl VectorTileProvider {
         }
 
         let tile_store = self.tiles.clone();
-        if tile_store.read().contains(index, style_id) {
+        let Some(store) = tile_store.try_read() else {
+            self.request_redraw();
+            return;
+        };
+        let loaded = store.contains(index, style_id);
+        drop(store);
+        if loaded {
             return;
         }
 
@@ -149,16 +155,25 @@ impl VectorTileProvider {
     /// If any of the tiles with the given indices was not pre-renderred with the given style id,
     /// it is just skipped.
     pub fn pack_tiles(&self, indices: &[TileIndex], style_id: VtStyleId, canvas: &dyn Canvas) {
-        let mut store = self.tiles.write();
         for index in indices {
-            if let Some((tile, mvt_tile)) = store.get_prepared(*index, style_id) {
+            let Some(store) = self.tiles.try_read() else {
+                self.request_redraw();
+                return;
+            };
+            let prepared = store.get_prepared(*index, style_id);
+            drop(store);
+            if let Some((tile, mvt_tile)) = prepared {
                 let packed = canvas.pack_bundle(&tile);
-                store.store_tile(
-                    *index,
-                    style_id,
-                    mvt_tile,
-                    PreparedTileState::Packed(packed.into()),
-                );
+                if let Some(mut store) = self.tiles.try_write() {
+                    store.store_tile(
+                        *index,
+                        style_id,
+                        mvt_tile,
+                        PreparedTileState::Packed(packed.into()),
+                    );
+                }
+                self.request_redraw();
+                return;
             }
         }
     }
@@ -167,12 +182,16 @@ impl VectorTileProvider {
     ///
     /// The tile must be packed before calling this method.
     pub fn get_tile(&self, index: TileIndex, style_id: VtStyleId) -> Option<Arc<dyn PackedBundle>> {
-        self.tiles.read().get_packed(index, style_id)
+        let Some(store) = self.tiles.try_read() else {
+            self.request_redraw();
+            return None;
+        };
+        store.get_packed(index, style_id)
     }
 
     /// Returns raw tile data for the given index.
     pub fn get_mvt_tile(&self, index: TileIndex) -> Option<Arc<MvtTile>> {
-        self.tiles.read().get_mvt_tile(index)
+        self.tiles.try_read()?.get_mvt_tile(index)
     }
 
     /// Set messenger to use to notify about tile updates.
@@ -223,6 +242,71 @@ impl VectorTileProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_uploads_are_limited_and_do_not_hold_the_tile_store_lock() {
+        use crate::layer::vector_tile_layer::VectorTileLayerBuilder;
+        use crate::render::render_bundle::RenderBundle;
+        use crate::render::{BundleToDraw, RenderOptions};
+        use std::cell::Cell;
+        struct Packed;
+        impl PackedBundle for Packed {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        struct TestCanvas {
+            provider: VectorTileProvider,
+            count: Cell<usize>,
+        }
+        impl Canvas for TestCanvas {
+            fn size(&self) -> galileo_types::cartesian::Size {
+                galileo_types::cartesian::Size::new(800.0, 600.0)
+            }
+            fn pack_bundle(&self, _: &RenderBundle) -> Box<dyn PackedBundle> {
+                assert!(
+                    self.provider.tiles.try_write().is_some(),
+                    "GPU packing must not hold the shared tile store lock"
+                );
+                self.count.set(self.count.get() + 1);
+                Box::new(Packed)
+            }
+            fn draw_bundles(&mut self, _: &[BundleToDraw], _: RenderOptions) {}
+            fn draw_screen_sets(&mut self) -> bool {
+                false
+            }
+        }
+        let layer = VectorTileLayerBuilder::new_rest(|_| String::new())
+            .build()
+            .unwrap();
+        let provider = layer.tile_provider.clone();
+        let style = layer.style_id;
+        let indices = [TileIndex::new(0, 0, 1), TileIndex::new(1, 0, 1)];
+        for index in indices {
+            let mut store = provider.tiles.write();
+            let cell = store.start_loading_tile(index, style);
+            store.store_tile(
+                index,
+                style,
+                cell,
+                PreparedTileState::Loaded(Arc::new(RenderBundle::default())),
+            );
+        }
+        let canvas = TestCanvas {
+            provider: provider.clone(),
+            count: Cell::new(0),
+        };
+        provider.pack_tiles(&indices, style, &canvas);
+        assert_eq!(canvas.count.get(), 1);
+        provider.pack_tiles(&indices, style, &canvas);
+        assert_eq!(canvas.count.get(), 2);
+        assert!(
+            indices
+                .iter()
+                .all(|index| provider.get_tile(*index, style).is_some())
+        );
+    }
 
     #[test]
     fn ids_are_unique() {
