@@ -1036,6 +1036,7 @@ impl Drop for EguiMapState {
 #[derive(Debug, Clone)]
 pub struct MapStateMessenger {
     pub requires_redraw: Arc<AtomicBool>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub context: egui::Context,
     #[cfg(not(target_arch = "wasm32"))]
     repaint: std::sync::mpsc::SyncSender<()>,

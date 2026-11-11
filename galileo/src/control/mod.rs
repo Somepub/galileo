@@ -12,7 +12,7 @@
 //! to the `EventProcessor` handler list.
 
 use galileo_types::cartesian::{Point2, Vector2};
-use maybe_sync::{MaybeSend, MaybeSync};
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 
 use crate::map::Map;
 

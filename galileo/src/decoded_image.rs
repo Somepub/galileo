@@ -65,7 +65,7 @@ impl DecodedImage {
         bytes: &[u8],
         max_dimension: u32,
     ) -> Result<Self, GalileoError> {
-        let reader = image::io::Reader::new(std::io::Cursor::new(bytes))
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
             .with_guessed_format()
             .map_err(|_| GalileoError::ImageDecode)?;
         let (width, height) = reader
@@ -159,7 +159,7 @@ mod serialization {
                         bytes,
                         dimensions.width(),
                         dimensions.height(),
-                        ColorType::Rgba8,
+                        ColorType::Rgba8.into(),
                     ) {
                         return Err(serde::ser::Error::custom(format!(
                             "failed to encode image to PNG: {err}"

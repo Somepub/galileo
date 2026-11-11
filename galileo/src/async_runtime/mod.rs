@@ -1,7 +1,7 @@
 use std::future::Future;
 
 #[cfg(not(target_arch = "wasm32"))]
-use maybe_sync::MaybeSend;
+use crate::maybe_sync::MaybeSend;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn fallback_runtime() -> &'static tokio::runtime::Runtime {

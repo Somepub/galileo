@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use galileo_mvt::MvtTile;
-use maybe_sync::{MaybeSend, MaybeSync};
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 use serde::{Deserialize, Serialize};
 
 use crate::layer::vector_tile_layer::style::VectorTileStyle;

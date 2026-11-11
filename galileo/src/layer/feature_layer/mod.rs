@@ -13,7 +13,7 @@ use galileo_types::geo::impls::projection::{AddDimensionProjection, IdentityProj
 use galileo_types::geo::{ChainProjection, Crs, InvertedProjection, NewGeoPoint, Projection};
 use galileo_types::geometry::{CartesianGeometry2d, Geometry};
 use galileo_types::geometry_type::{CartesianSpace2d, CartesianSpace3d, GeoSpace2d};
-use maybe_sync::{MaybeSend, MaybeSync};
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 use num_traits::AsPrimitive;
 use parking_lot::{Mutex, RwLock};
 

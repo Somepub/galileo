@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use galileo_mvt::MvtTile;
-use maybe_sync::{MaybeSend, MaybeSync};
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 
 use crate::error::GalileoError;
 use crate::layer::data_provider::{PersistentCacheController, UrlSource};

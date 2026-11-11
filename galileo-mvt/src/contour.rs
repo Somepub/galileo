@@ -384,10 +384,8 @@ mod tests {
         let layer = tile.layers.iter().find(|l| l.name == "water").unwrap();
         for feature in &layer.features {
             let geometry = &feature.geometry;
-            let bytes =
-                bincode::serde::encode_to_vec(geometry, bincode::config::standard()).unwrap();
-            let (deserialized, _): (MvtGeometry, _) =
-                bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+            let bytes = postcard::to_allocvec(geometry).unwrap();
+            let deserialized: MvtGeometry = postcard::from_bytes(&bytes).unwrap();
 
             assert_eq!(&deserialized, geometry);
         }

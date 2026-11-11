@@ -5,7 +5,7 @@ use std::sync::{
 };
 
 use bytes::Bytes;
-use maybe_sync::{MaybeSend, MaybeSync};
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 use parking_lot::Mutex;
 use quick_cache::{Weighter, sync::Cache};
 use tokio::sync::watch;
@@ -50,6 +50,24 @@ const MAX_FALLBACK_TILE_LOADS: usize = 1;
 
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 const MAX_FALLBACK_TILE_LOADS: usize = 2;
+
+fn increment_below(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
 
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
 const MAX_TILE_PACKS_PER_FRAME: usize = 3;
@@ -342,8 +360,8 @@ impl Drop for ActiveLoadPermit {
 struct ImageWeighter;
 
 impl Weighter<TileIndex, Arc<DecodedImage>> for ImageWeighter {
-    fn weight(&self, _key: &TileIndex, value: &Arc<DecodedImage>) -> u32 {
-        value.byte_size().clamp(1, u32::MAX as usize) as u32
+    fn weight(&self, _key: &TileIndex, value: &Arc<DecodedImage>) -> u64 {
+        value.byte_size().clamp(1, u32::MAX as usize) as u64
     }
 }
 
@@ -351,11 +369,9 @@ impl Weighter<TileIndex, Arc<DecodedImage>> for ImageWeighter {
 struct TileStateWeighter;
 
 impl Weighter<WrappingTileIndex, TileState> for TileStateWeighter {
-    fn weight(&self, _key: &WrappingTileIndex, value: &TileState) -> u32 {
+    fn weight(&self, _key: &WrappingTileIndex, value: &TileState) -> u64 {
         match value {
-            TileState::Rendered(bundle) => {
-                bundle.memory_size_bytes().clamp(1, u32::MAX as u64) as u32
-            }
+            TileState::Rendered(bundle) => bundle.memory_size_bytes().clamp(1, u32::MAX as u64),
             _ => 1,
         }
     }
@@ -461,11 +477,7 @@ impl RasterTileProvider {
             None
         } else {
             let active_fallback_loads = self.active_fallback_loads.clone();
-            let started = active_fallback_loads
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                    (active < MAX_FALLBACK_TILE_LOADS).then_some(active + 1)
-                })
-                .is_ok();
+            let started = increment_below(&active_fallback_loads, MAX_FALLBACK_TILE_LOADS);
             if !started {
                 return None;
             }
@@ -473,11 +485,7 @@ impl RasterTileProvider {
         };
 
         let active_loads = self.active_loads.clone();
-        let started = active_loads
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < MAX_CONCURRENT_TILE_LOADS).then_some(active + 1)
-            })
-            .is_ok();
+        let started = increment_below(&active_loads, MAX_CONCURRENT_TILE_LOADS);
         if !started {
             if let Some(active_fallback_loads) = &active_fallback_loads {
                 active_fallback_loads.fetch_sub(1, Ordering::AcqRel);

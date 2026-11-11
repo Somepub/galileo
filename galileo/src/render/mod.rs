@@ -8,7 +8,7 @@ use std::any::Any;
 use std::borrow::Cow;
 
 use galileo_types::cartesian::{Size, Vector2};
-use maybe_sync::{MaybeSend, MaybeSync};
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 use render_bundle::RenderBundle;
 use serde::{Deserialize, Serialize};
 

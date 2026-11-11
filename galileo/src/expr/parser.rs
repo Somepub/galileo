@@ -346,7 +346,10 @@ fn number<'src>() -> impl Parser<'src, &'src str, f64, Error<'src>> {
         .then(fraction)
         .then(exponent)
         .to_slice()
-        .try_map(|s: &str, span| s.parse::<f64>().map_err(|e| Rich::custom(span, e)))
+        .try_map(|s: &str, span| {
+            s.parse::<f64>()
+                .map_err(|error| Rich::custom(span, error.to_string()))
+        })
 }
 
 fn number_literal<'src>() -> impl Parser<'src, &'src str, ExprValue<'static>, Error<'src>> {

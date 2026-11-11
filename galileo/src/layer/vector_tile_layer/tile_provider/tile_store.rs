@@ -74,10 +74,10 @@ impl Default for TileStore {
 struct TileWeighter;
 
 impl Weighter<(TileIndex, VtStyleId), TileStoreEntry> for TileWeighter {
-    fn weight(&self, _key: &(TileIndex, VtStyleId), val: &TileStoreEntry) -> u32 {
+    fn weight(&self, _key: &(TileIndex, VtStyleId), val: &TileStoreEntry) -> u64 {
         match &val.prepared_tile {
-            PreparedTileState::Loaded(v) => v.world_set.approx_buffer_size() as u32,
-            _ => AVG_TILE_SIZE as u32,
+            PreparedTileState::Loaded(v) => v.world_set.approx_buffer_size() as u64,
+            _ => AVG_TILE_SIZE as u64,
         }
     }
 }
@@ -91,10 +91,6 @@ struct TileStoreLcState {
 
 impl Lifecycle<(TileIndex, VtStyleId), TileStoreEntry> for TileStoreLc {
     type RequestState = TileStoreLcState;
-
-    fn begin_request(&self) -> Self::RequestState {
-        TileStoreLcState::default()
-    }
 
     fn on_evict(
         &self,
@@ -203,9 +199,9 @@ impl TileStore {
     }
 
     fn insert_entry(&mut self, index: TileIndex, style_id: VtStyleId, entry: TileStoreEntry) {
-        let lc = self
-            .processed
-            .insert_with_lifecycle((index, style_id), entry);
+        let mut lc = TileStoreLcState::default();
+        self.processed
+            .insert_with_lifecycle((index, style_id), entry, &mut lc);
 
         for index in lc.evicted {
             self.on_bundle_evicted(index)

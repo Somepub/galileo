@@ -310,8 +310,7 @@ mod tests {
             symbol: VectorTileSymbol::None,
         };
 
-        let serialized = bincode::serde::encode_to_vec(&rule, bincode::config::standard()).unwrap();
-        let _: (StyleRule, _) =
-            bincode::serde::decode_from_slice(&serialized, bincode::config::standard()).unwrap();
+        let serialized = postcard::to_allocvec(&rule).unwrap();
+        let _: StyleRule = postcard::from_bytes(&serialized).unwrap();
     }
 }

@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use maybe_sync::{MaybeSend, MaybeSync};
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 use parking_lot::RwLock;
 
 use crate::TileSchema;

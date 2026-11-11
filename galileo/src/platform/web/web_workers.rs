@@ -157,7 +157,7 @@ impl WebWorkerService {
     }
 
     fn send_request(&self, request: &WebWorkerRequest, worker: &Worker) {
-        let bytes = bincode::serde::encode_to_vec(request, bincode::config::standard())
+        let bytes = postcard::to_allocvec(request)
             .expect("failed to serialize ww request");
         let buf = serde_bytes::ByteBuf::from(bytes);
         worker
@@ -202,8 +202,8 @@ impl WebWorkerService {
                 };
 
                 let response: WebWorkerResponse =
-                    match bincode::serde::decode_from_slice(&bytes, bincode::config::standard()) {
-                        Ok(v) => v.0,
+                    match postcard::from_bytes(&bytes) {
+                        Ok(v) => v,
                         Err(err) => {
                             log::error!(
                                 "Failed to deserialize message ({:?}) from web worker: {err:?}",
@@ -294,7 +294,7 @@ mod worker {
     }
 
     fn send_response(response: WebWorkerResponse) {
-        let bytes = bincode::serde::encode_to_vec(&response, bincode::config::standard())
+        let bytes = postcard::to_allocvec(&response)
             .expect("failed to serialize ww response");
         let buf = serde_bytes::ByteBuf::from(bytes);
         let js_value =
@@ -320,9 +320,8 @@ mod worker {
         let buf: ByteBuf = serde_wasm_bindgen::from_value(msg)
             .expect("failed to decode JsValue into web worker request");
         let bytes = buf.into_vec();
-        let (request, _): (WebWorkerRequest, _) =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
-                .expect("failed to decode bytes into request");
+        let request: WebWorkerRequest =
+            postcard::from_bytes(&bytes).expect("failed to decode bytes into request");
 
         let WebWorkerRequest {
             request_id,
@@ -346,7 +345,7 @@ mod worker {
         );
 
         let start = web_time::Instant::now();
-        let bytes = bincode::serde::encode_to_vec(&response, bincode::config::standard())
+        let bytes = postcard::to_allocvec(&response)
             .expect("failed to serialize ww response");
         let buf = serde_bytes::ByteBuf::from(bytes);
         let result =
