@@ -13,6 +13,32 @@ use crate::platform::PlatformService;
 
 pub mod vt_processor;
 
+/// Creates an HTTP client builder with Galileo's native TLS configuration.
+///
+/// Applications that make requests outside Galileo's loaders can use this to
+/// share the same certificate roots while providing an application-specific
+/// user agent and request policies.
+pub fn http_client_builder(
+    user_agent: impl Into<String>,
+) -> Result<reqwest::ClientBuilder, GalileoError> {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| GalileoError::Configuration(error.to_string()))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+
+    Ok(reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .user_agent(user_agent.into())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(20)))
+}
+
 /// Platform service for native applications.
 #[derive(Debug, Clone)]
 pub struct NativePlatformService {
@@ -22,22 +48,8 @@ pub struct NativePlatformService {
 #[async_trait]
 impl PlatformService for NativePlatformService {
     fn new() -> Self {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("TLS provider has no supported protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let http_client = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls)
-            .user_agent("galileo/0.1")
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(20))
-            .build()
+        let http_client = http_client_builder("galileo/0.1")
+            .and_then(|builder| builder.build().map_err(GalileoError::from))
             .expect("Failed to initialize http client");
 
         Self { http_client }
