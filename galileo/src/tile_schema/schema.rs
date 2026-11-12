@@ -69,7 +69,7 @@ impl TileSchema {
     /// Resolution of the given z-level, if exists.
     pub fn lod_resolution(&self, z: u32) -> Option<f64> {
         let resolution = *self.lods.get(z as usize)?;
-        if resolution.is_finite() && resolution > 0.0 {
+        if resolution.is_finite() && resolution > 0.0 && resolution != f64::MAX {
             Some(resolution)
         } else {
             None
@@ -273,7 +273,10 @@ impl TileSchema {
 
         let world_x_min = self.world_min_x_index(lod.resolution);
         let world_x_max = self.world_max_x_index(lod.resolution);
-        let index_range = world_x_max - world_x_min + 1;
+        let index_range = world_x_max
+            .checked_sub(world_x_min)
+            .and_then(|range| range.checked_add(1))
+            .filter(|range| *range > 0)?;
 
         let actual_x =
             move |display_x: i32| (display_x - world_x_min).rem_euclid(index_range) + world_x_min;
