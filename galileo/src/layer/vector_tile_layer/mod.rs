@@ -44,6 +44,12 @@ pub struct VectorTileLayer {
     attribution: Option<Attribution>,
 }
 
+impl Drop for VectorTileLayer {
+    fn drop(&mut self) {
+        self.tile_provider.drop_style(self.style_id);
+    }
+}
+
 impl std::fmt::Debug for VectorTileLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RasterTileLayer")
@@ -86,9 +92,8 @@ impl Layer for VectorTileLayer {
 
     fn prepare(&self, view: &MapView) {
         if let Some(iter) = self.tile_schema.iter_tiles(view) {
-            for index in iter {
-                self.tile_provider.load_tile(index.into(), self.style_id);
-            }
+            let indices: Vec<TileIndex> = iter.map(Into::into).collect();
+            self.tile_provider.prepare_tiles(&indices, self.style_id);
         }
     }
 

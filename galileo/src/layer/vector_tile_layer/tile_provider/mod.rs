@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use futures::future::{AbortHandle, Abortable};
 use galileo_mvt::MvtTile;
 use loader::VectorTileLoader;
 use parking_lot::RwLock;
@@ -91,6 +92,7 @@ impl VectorTileProvider {
 
     /// Removes the style from the list of registered styles.
     pub fn drop_style(&mut self, style_id: VtStyleId) {
+        self.tiles.write().drop_style(style_id);
         self.processor.drop_style(style_id);
     }
 
@@ -104,50 +106,69 @@ impl VectorTileProvider {
         }
 
         let tile_store = self.tiles.clone();
-        let Some(store) = tile_store.try_read() else {
+        let Some(mut store) = tile_store.try_write() else {
             self.request_redraw();
             return;
         };
-        let loaded = store.contains(index, style_id);
-        drop(store);
-        if loaded {
+        if store.contains(index, style_id) {
             return;
         }
-
-        log::debug!("Loading vector tile {index:?}");
+        let cell = store.start_loading_tile(index, style_id);
+        let (abort, registration) = AbortHandle::new_pair();
+        store.set_abort(index, style_id, abort);
+        drop(store);
 
         let processor = self.processor.clone();
         let data_provider = self.loader.clone();
         let messenger = self.messenger.clone();
-
         crate::async_runtime::spawn(async move {
-            let cell = {
-                let mut store = tile_store.write();
-                if store.contains(index, style_id) {
-                    return;
+            let work = async move {
+                let tile_state = cell
+                    .get_or_init(|| async { Self::download(index, data_provider).await })
+                    .await;
+
+                log::debug!("Tile {index:?} is loaded. Preparing.");
+
+                let tile_state = Self::prepare_tile(tile_state, index, style_id, processor).await;
+
+                log::debug!("tile {index:?} is prepared.");
+
+                tile_store
+                    .write()
+                    .store_tile(index, style_id, cell, tile_state);
+
+                if let Some(messenger) = messenger {
+                    messenger.request_redraw();
                 }
-
-                store.start_loading_tile(index, style_id)
             };
-
-            let tile_state = cell
-                .get_or_init(|| async { Self::download(index, data_provider).await })
-                .await;
-
-            log::debug!("Tile {index:?} is loaded. Preparing.");
-
-            let tile_state = Self::prepare_tile(tile_state, index, style_id, processor).await;
-
-            log::debug!("tile {index:?} is prepared.");
-
-            tile_store
-                .write()
-                .store_tile(index, style_id, cell, tile_state);
-
-            if let Some(messenger) = messenger {
-                messenger.request_redraw();
-            }
+            let _ = Abortable::new(work, registration).await;
         });
+    }
+
+    /// Prepares a viewport, retaining its tiles and cancelling work that is no longer visible.
+    pub fn prepare_tiles(&self, indices: &[TileIndex], style_id: VtStyleId) {
+        {
+            let Some(mut store) = self.tiles.try_write() else {
+                self.request_redraw();
+                return;
+            };
+            store.set_visible(indices, style_id);
+        }
+        if indices.is_empty() {
+            return;
+        }
+        let center_x =
+            indices.iter().map(|index| index.x as f64).sum::<f64>() / indices.len() as f64;
+        let center_y =
+            indices.iter().map(|index| index.y as f64).sum::<f64>() / indices.len() as f64;
+        let distance = |index: &TileIndex| {
+            (index.x as f64 - center_x).powi(2) + (index.y as f64 - center_y).powi(2)
+        };
+        let mut ordered = indices.to_vec();
+        ordered.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+        for index in ordered {
+            self.load_tile(index, style_id);
+        }
     }
 
     /// Move the pre-renderred tile data into GPU memory.
@@ -242,6 +263,75 @@ impl VectorTileProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn visible_tiles_finish_once_when_viewport_exceeds_cache_capacity() {
+        use crate::{
+            layer::vector_tile_layer::tile_provider::loader::TileLoadError,
+            platform::native::vt_processor::ThreadVtProcessor,
+            render::{BundleToDraw, RenderOptions, render_bundle::RenderBundle},
+            tile_schema::TileSchemaBuilder,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct Loader(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl VectorTileLoader for Loader {
+            async fn load(&self, _: TileIndex) -> Result<MvtTile, TileLoadError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                Ok(MvtTile { layers: vec![] })
+            }
+        }
+        struct Packed;
+        impl PackedBundle for Packed {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn memory_size_bytes(&self) -> u64 {
+                2 * 1024 * 1024
+            }
+        }
+        struct TestCanvas;
+        impl Canvas for TestCanvas {
+            fn size(&self) -> galileo_types::cartesian::Size {
+                galileo_types::cartesian::Size::new(1920.0, 1080.0)
+            }
+            fn pack_bundle(&self, _: &RenderBundle) -> Box<dyn PackedBundle> {
+                Box::new(Packed)
+            }
+            fn draw_bundles(&mut self, _: &[BundleToDraw], _: RenderOptions) {}
+            fn draw_screen_sets(&mut self) -> bool {
+                false
+            }
+        }
+        let loads = Arc::new(AtomicUsize::new(0));
+        let schema = TileSchemaBuilder::web_mercator(0..=14).build().unwrap();
+        let mut provider = VectorTileProvider::new(
+            Arc::new(Loader(loads.clone())),
+            Arc::new(ThreadVtProcessor::new(schema)),
+        );
+        let style = provider.add_style(VectorTileStyle::default());
+        let indices: Vec<_> = (0..48).map(|x| TileIndex::new(x, 0, 6)).collect();
+        for _ in 0..300 {
+            provider.prepare_tiles(&indices, style);
+            provider.pack_tiles(&indices, style, &TestCanvas);
+            if indices
+                .iter()
+                .all(|index| provider.get_tile(*index, style).is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(
+            indices
+                .iter()
+                .all(|index| provider.get_tile(*index, style).is_some())
+        );
+        assert_eq!(loads.load(Ordering::Relaxed), indices.len());
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

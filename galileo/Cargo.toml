@@ -33,6 +33,7 @@ cfg-if = { workspace = true }
 chumsky = { workspace = true }
 either = { workspace = true }
 futures-intrusive = { workspace = true }
+futures = { workspace = true }
 galileo-mvt = { workspace = true }
 galileo-types = { workspace = true }
 geojson = { workspace = true, optional = true }
@@ -93,7 +94,6 @@ bytemuck = { workspace = true, features = ["derive", "extern_crate_alloc"] }
 console_error_panic_hook = { workspace = true }
 console_log = { workspace = true }
 fontdb = { workspace = true }
-futures = { workspace = true }
 wgpu = { workspace = true, default-features = false, features = ["webgl", "wgsl"] }
 wasm-bindgen-futures = { workspace = true }
 wasm-bindgen = { workspace = true }
