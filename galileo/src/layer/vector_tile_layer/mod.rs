@@ -3,12 +3,13 @@
 //! the given [`VectorTileStyle`].
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::sync::Arc;
 use web_time::Duration;
 
 use galileo_mvt::{MvtFeature, MvtGeometry};
 use galileo_types::MultiPolygon;
-use galileo_types::cartesian::{CartesianPoint2d, Point2, Point3, Vector2};
+use galileo_types::cartesian::{CartesianPoint2d, CartesianPoint3d, Point2, Point3, Vector2};
 use galileo_types::geometry::CartesianGeometry2d;
 use galileo_types::impls::{ClosedContour, Polygon};
 use parking_lot::Mutex;
@@ -22,7 +23,7 @@ use crate::layer::vector_tile_layer::tile_provider::{VectorTileProvider, VtStyle
 use crate::messenger::Messenger;
 use crate::render::render_bundle::RenderBundle;
 use crate::render::{BundleToDraw, Canvas, PackedBundle, PolygonPaint, RenderOptions};
-use crate::tile_schema::{TileIndex, TileSchema};
+use crate::tile_schema::{TileIndex, TileSchema, WrappingTileIndex};
 use crate::view::MapView;
 
 mod builder;
@@ -32,6 +33,11 @@ mod vector_tile;
 pub use builder::VectorTileLayerBuilder;
 
 use super::tiles::TilesContainer;
+
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+const FALLBACK_LEVELS: u32 = 1;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+const FALLBACK_LEVELS: u32 = 3;
 
 /// Vector tile layers use [tile providers](VectorTileProvider) to load prepared vector tiles, and then render them using
 /// specified [styles](VectorTileStyle).
@@ -67,16 +73,54 @@ struct PreviousBackground {
 
 impl Layer for VectorTileLayer {
     fn render(&self, view: &MapView, canvas: &mut dyn Canvas) {
-        self.update_displayed_tiles(view, canvas);
+        let exact_indices = self.visible_tile_indices(view);
+        let exact_z = exact_indices.first().map(|index| index.z);
+        let fallback_indices = exact_z
+            .filter(|_| self.exact_tiles_missing(&exact_indices))
+            .map(|z| self.fallback_tile_indices(view, z))
+            .unwrap_or_default();
+
+        let mut to_pack = Vec::new();
+        let mut seen = HashSet::new();
+        for index in fallback_indices.iter().chain(&exact_indices) {
+            let index = TileIndex::from(*index);
+            if seen.insert(index) {
+                to_pack.push(index);
+            }
+        }
+        let needs_redraw = self
+            .tile_provider
+            .pack_tiles(&to_pack, self.style_id, canvas);
+        let requires_redraw = self
+            .displayed_tiles
+            .update_displayed_tiles(exact_indices, self.style_id);
 
         let Some(background_bundle) = self.create_background_bundle(view, canvas) else {
             // View is impossible to render
             return;
         };
 
+        let fallback_tiles: Vec<_> = fallback_indices
+            .iter()
+            .filter_map(|index| {
+                let bundle = self
+                    .tile_provider
+                    .get_tile(TileIndex::from(*index), self.style_id)?;
+                let bbox = self.tile_schema.tile_bbox(*index)?;
+                Some((
+                    bundle,
+                    Vector2::new(bbox.x_min() as f32, bbox.y_max() as f32),
+                ))
+            })
+            .collect();
         let displayed_tiles = self.displayed_tiles.tiles.lock();
         let to_render: Vec<_> =
             std::iter::once(BundleToDraw::with_opacity(&*background_bundle, 1.0))
+                .chain(
+                    fallback_tiles
+                        .iter()
+                        .map(|(bundle, position)| BundleToDraw::new(&**bundle, 1.0, *position)),
+                )
                 .chain(displayed_tiles.values().filter_map(|v| {
                     let bbox = self.tile_schema.tile_bbox(v.index)?;
                     Some(BundleToDraw::new(
@@ -88,13 +132,35 @@ impl Layer for VectorTileLayer {
                 .collect();
 
         canvas.draw_bundles(&to_render, RenderOptions::default());
+        drop(displayed_tiles);
+        if requires_redraw || needs_redraw {
+            self.tile_provider.request_redraw();
+        }
     }
 
     fn prepare(&self, view: &MapView) {
-        if let Some(iter) = self.tile_schema.iter_tiles(view) {
-            let indices: Vec<TileIndex> = iter.map(Into::into).collect();
-            self.tile_provider.prepare_tiles(&indices, self.style_id);
+        let exact_indices = self.visible_tile_indices(view);
+        if exact_indices.is_empty() {
+            return;
         }
+
+        let mut indices = Vec::new();
+        let mut seen = HashSet::new();
+        for index in &exact_indices {
+            let index = TileIndex::from(*index);
+            if seen.insert(index) {
+                indices.push(index);
+            }
+        }
+        if self.exact_tiles_missing(&exact_indices) {
+            for index in self.fallback_tile_indices(view, exact_indices[0].z) {
+                let index = TileIndex::from(index);
+                if seen.insert(index) {
+                    indices.push(index);
+                }
+            }
+        }
+        self.tile_provider.prepare_tiles(&indices, self.style_id);
     }
 
     fn set_messenger(&mut self, messenger: Arc<dyn Messenger>) {
@@ -149,24 +215,57 @@ impl VectorTileLayer {
         }
     }
 
-    fn update_displayed_tiles(&self, view: &MapView, canvas: &dyn Canvas) {
-        let Some(tile_iter) = self.tile_schema.iter_tiles(view) else {
-            return;
-        };
+    fn visible_tile_indices(&self, view: &MapView) -> Vec<WrappingTileIndex> {
+        self.tile_schema
+            .iter_tiles(view)
+            .map(Iterator::collect)
+            .unwrap_or_default()
+    }
 
-        let needed_indices: Vec<_> = tile_iter.collect();
-        let mut to_pack: Vec<TileIndex> = needed_indices.iter().map(|t| (*t).into()).collect();
-        to_pack.dedup();
+    fn exact_tiles_missing(&self, indices: &[WrappingTileIndex]) -> bool {
+        indices.iter().any(|index| {
+            self.tile_provider
+                .get_tile(TileIndex::from(*index), self.style_id)
+                .is_none()
+        })
+    }
 
-        self.tile_provider
-            .pack_tiles(&to_pack, self.style_id, canvas);
-        let requires_redraw = self
-            .displayed_tiles
-            .update_displayed_tiles(needed_indices, self.style_id);
+    fn fallback_tile_indices(&self, view: &MapView, exact_z: u32) -> Vec<WrappingTileIndex> {
+        let min_z = exact_z.saturating_sub(FALLBACK_LEVELS);
+        let mut result = Vec::new();
+        let mut seen = HashSet::new();
 
-        if requires_redraw {
-            self.tile_provider.request_redraw();
+        for z in min_z..exact_z {
+            let Some(indices) = self.tile_schema.iter_tiles_at_z(view, z) else {
+                continue;
+            };
+            for index in indices {
+                if seen.insert(index) {
+                    result.push(index);
+                }
+            }
         }
+
+        let Some(position) = view.projected_position() else {
+            return result;
+        };
+        let center = Point2::new(position.x(), position.y());
+        result.sort_by(|left, right| {
+            left.z.cmp(&right.z).then_with(|| {
+                let left_distance = self
+                    .tile_schema
+                    .tile_bbox(*left)
+                    .map(|bbox| bbox.center().distance_sq(&center))
+                    .unwrap_or(f64::INFINITY);
+                let right_distance = self
+                    .tile_schema
+                    .tile_bbox(*right)
+                    .map(|bbox| bbox.center().distance_sq(&center))
+                    .unwrap_or(f64::INFINITY);
+                left_distance.total_cmp(&right_distance)
+            })
+        });
+        result
     }
 
     fn fade_in_duration(&self) -> Duration {

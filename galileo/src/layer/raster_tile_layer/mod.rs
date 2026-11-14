@@ -4,7 +4,9 @@ use std::any::Any;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use futures::future::join_all;
 use galileo_types::cartesian::{CartesianPoint2d, CartesianPoint3d, Point2, Vector2};
+use provider::MAX_CONCURRENT_TILE_LOADS;
 use provider::{RasterTileProvider, TileLoadRequest};
 use web_time::Duration;
 
@@ -190,10 +192,9 @@ impl RasterTileLayer {
             })
             .collect::<Vec<_>>();
         prioritized.sort_by(|left, right| {
-            right
-                .0
+            left.0
                 .z
-                .cmp(&left.0.z)
+                .cmp(&right.0.z)
                 .then_with(|| left.1.total_cmp(&right.1))
         });
 
@@ -351,26 +352,29 @@ impl RasterTileLayer {
             self.tile_container
                 .tile_provider
                 .update_desired_tiles(&indices);
-            for index in indices {
-                let Some(request) = self.tile_container.tile_provider.begin_load(index, true)
-                else {
-                    continue;
-                };
-                let guard = TileLoadGuard {
-                    index,
-                    request_id: request.request_id,
-                    tiles: self.tile_container.clone(),
-                };
-                Self::load_tile(
-                    index,
-                    self.tile_loader.clone(),
-                    self.tile_container.clone(),
-                    self.messenger.clone(),
-                    request,
-                    web_time::Instant::now(),
-                    guard,
-                )
-                .await;
+            for batch in indices.chunks(MAX_CONCURRENT_TILE_LOADS) {
+                let loads = batch
+                    .iter()
+                    .copied()
+                    .filter_map(|index| {
+                        let request = self.tile_container.tile_provider.begin_load(index, true)?;
+                        let guard = TileLoadGuard {
+                            index,
+                            request_id: request.request_id,
+                            tiles: self.tile_container.clone(),
+                        };
+                        Some(Self::load_tile(
+                            index,
+                            self.tile_loader.clone(),
+                            self.tile_container.clone(),
+                            self.messenger.clone(),
+                            request,
+                            web_time::Instant::now(),
+                            guard,
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                join_all(loads).await;
             }
         }
     }

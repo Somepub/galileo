@@ -1,7 +1,9 @@
 //! Vector tile layer tile providers
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use futures::future::{AbortHandle, Abortable};
 use galileo_mvt::MvtTile;
@@ -14,6 +16,7 @@ use crate::layer::vector_tile_layer::style::VectorTileStyle;
 use crate::messenger::Messenger;
 use crate::render::{Canvas, PackedBundle};
 use crate::tile_schema::{TileIndex, WrappingTileIndex};
+use web_time::Instant;
 
 pub mod loader;
 pub mod processor;
@@ -25,6 +28,14 @@ pub use vt_processor::{VectorTileDecodeContext, VtProcessor};
 use crate::layer::vector_tile_layer::tile_provider::tile_store::{
     MvtTileState, PreparedTileState, TileStore,
 };
+
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+const MAX_TILE_PACKS_PER_FRAME: usize = 3;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+const MAX_TILE_PACKS_PER_FRAME: usize = 8;
+
+const TILE_ERROR_RETRY_AFTER: Duration = Duration::from_secs(2);
+const TILE_ERROR_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Identifier of a vector tile style.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -113,6 +124,7 @@ impl VectorTileProvider {
         if store.contains(index, style_id) {
             return;
         }
+        let retry_count = store.retry_count(index, style_id);
         let cell = store.start_loading_tile(index, style_id);
         let (abort, registration) = AbortHandle::new_pair();
         store.set_abort(index, style_id, abort);
@@ -129,7 +141,16 @@ impl VectorTileProvider {
 
                 log::debug!("Tile {index:?} is loaded. Preparing.");
 
-                let tile_state = Self::prepare_tile(tile_state, index, style_id, processor).await;
+                let tile_state =
+                    Self::prepare_tile(tile_state, index, style_id, processor, retry_count).await;
+
+                let retry_after = match &tile_state {
+                    PreparedTileState::Error {
+                        retry_at: Some(retry_at),
+                        ..
+                    } => Some(retry_at.duration_since(Instant::now())),
+                    _ => None,
+                };
 
                 log::debug!("tile {index:?} is prepared.");
 
@@ -138,6 +159,9 @@ impl VectorTileProvider {
                     .store_tile(index, style_id, cell, tile_state);
 
                 if let Some(messenger) = messenger {
+                    if let Some(retry_after) = retry_after {
+                        schedule_tile_retry(messenger.clone(), retry_after);
+                    }
                     messenger.request_redraw();
                 }
             };
@@ -157,15 +181,26 @@ impl VectorTileProvider {
         if indices.is_empty() {
             return;
         }
-        let center_x =
-            indices.iter().map(|index| index.x as f64).sum::<f64>() / indices.len() as f64;
-        let center_y =
-            indices.iter().map(|index| index.y as f64).sum::<f64>() / indices.len() as f64;
+        let mut zoom_centers = HashMap::<u32, (f64, f64, usize)>::new();
+        for index in indices {
+            let center = zoom_centers.entry(index.z).or_default();
+            center.0 += index.x as f64;
+            center.1 += index.y as f64;
+            center.2 += 1;
+        }
+        let zoom_centers = zoom_centers
+            .into_iter()
+            .map(|(zoom, (x, y, count))| (zoom, (x / count as f64, y / count as f64)))
+            .collect::<HashMap<_, _>>();
         let distance = |index: &TileIndex| {
+            let (center_x, center_y) = zoom_centers[&index.z];
             (index.x as f64 - center_x).powi(2) + (index.y as f64 - center_y).powi(2)
         };
         let mut ordered = indices.to_vec();
-        ordered.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+        ordered.sort_by(|a, b| {
+            a.z.cmp(&b.z)
+                .then_with(|| distance(a).total_cmp(&distance(b)))
+        });
         for index in ordered {
             self.load_tile(index, style_id);
         }
@@ -175,15 +210,25 @@ impl VectorTileProvider {
     ///
     /// If any of the tiles with the given indices was not pre-renderred with the given style id,
     /// it is just skipped.
-    pub fn pack_tiles(&self, indices: &[TileIndex], style_id: VtStyleId, canvas: &dyn Canvas) {
+    pub fn pack_tiles(
+        &self,
+        indices: &[TileIndex],
+        style_id: VtStyleId,
+        canvas: &dyn Canvas,
+    ) -> bool {
+        let mut packed_this_frame = 0;
+        let mut needs_redraw = false;
         for index in indices {
             let Some(store) = self.tiles.try_read() else {
                 self.request_redraw();
-                return;
+                return true;
             };
             let prepared = store.get_prepared(*index, style_id);
             drop(store);
             if let Some((tile, mvt_tile)) = prepared {
+                if packed_this_frame >= MAX_TILE_PACKS_PER_FRAME {
+                    return true;
+                }
                 let packed = canvas.pack_bundle(&tile);
                 if let Some(mut store) = self.tiles.try_write() {
                     store.store_tile(
@@ -192,11 +237,15 @@ impl VectorTileProvider {
                         mvt_tile,
                         PreparedTileState::Packed(packed.into()),
                     );
+                    packed_this_frame += 1;
+                    needs_redraw = true;
+                } else {
+                    self.request_redraw();
+                    return true;
                 }
-                self.request_redraw();
-                return;
             }
         }
+        needs_redraw
     }
 
     /// Return render bundle for given tile.
@@ -235,7 +284,12 @@ impl VectorTileProvider {
     async fn download(tile_index: TileIndex, loader: Arc<dyn VectorTileLoader>) -> MvtTileState {
         match loader.load(tile_index).await {
             Ok(mvt_tile) => MvtTileState::Loaded(Arc::new(mvt_tile)),
-            Err(_) => MvtTileState::Error(),
+            Err(error) => {
+                if error != loader::TileLoadError::DoesNotExist {
+                    log::warn!("Failed to load vector tile {tile_index:?}: {error:?}");
+                }
+                MvtTileState::Error(error)
+            }
         }
     }
 
@@ -244,6 +298,7 @@ impl VectorTileProvider {
         index: TileIndex,
         style_id: VtStyleId,
         processor: Arc<dyn VectorTileProcessor>,
+        retry_count: u8,
     ) -> PreparedTileState {
         match mvt_tile_state {
             MvtTileState::Loaded(mvt_tile) => {
@@ -252,11 +307,67 @@ impl VectorTileProvider {
                     .await
                 {
                     Ok(render_bundle) => PreparedTileState::Loaded(Arc::new(render_bundle)),
-                    Err(_) => PreparedTileState::Error,
+                    Err(crate::layer::vector_tile_layer::tile_provider::processor::TileProcessingError::Internal) => {
+                        retryable_tile_error(retry_count)
+                    }
+                    Err(error) => {
+                        log::warn!("Failed to prepare vector tile {index:?}: {error:?}");
+                        permanent_tile_error(retry_count)
+                    }
                 }
             }
-            MvtTileState::Error() => PreparedTileState::Error,
+            MvtTileState::Error(loader::TileLoadError::Network) => {
+                retryable_tile_error(retry_count)
+            }
+            MvtTileState::Error(_) => permanent_tile_error(retry_count),
         }
+    }
+}
+
+fn retryable_tile_error(retry_count: u8) -> PreparedTileState {
+    let retry_count = retry_count.saturating_add(1);
+    let multiplier = 1u32
+        .checked_shl(u32::from(retry_count.saturating_sub(1)))
+        .unwrap_or(u32::MAX);
+    let retry_after = TILE_ERROR_RETRY_AFTER
+        .saturating_mul(multiplier)
+        .min(TILE_ERROR_RETRY_MAX);
+    PreparedTileState::Error {
+        retry_at: Some(Instant::now() + retry_after),
+        retry_count,
+    }
+}
+
+fn permanent_tile_error(retry_count: u8) -> PreparedTileState {
+    PreparedTileState::Error {
+        retry_at: None,
+        retry_count,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn schedule_tile_retry(messenger: Arc<dyn Messenger>, retry_after: Duration) {
+    crate::async_runtime::spawn(async move {
+        tokio::time::sleep(retry_after).await;
+        messenger.request_redraw();
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn schedule_tile_retry(messenger: Arc<dyn Messenger>, retry_after: Duration) {
+    use wasm_bindgen::JsCast;
+    let Some(window) = web_sys::window() else {
+        log::warn!("Cannot schedule vector tile retry without a browser window");
+        return;
+    };
+    let callback = wasm_bindgen::closure::Closure::once(move || messenger.request_redraw());
+    let delay = retry_after.as_millis().min(i32::MAX as u128) as i32;
+    match window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        delay,
+    ) {
+        Ok(_) => callback.forget(),
+        Err(error) => log::warn!("Cannot schedule vector tile retry: {error:?}"),
     }
 }
 

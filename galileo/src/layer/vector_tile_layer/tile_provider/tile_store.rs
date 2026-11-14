@@ -7,8 +7,10 @@ use galileo_mvt::MvtTile;
 use quick_cache::unsync::Cache;
 use quick_cache::{DefaultHashBuilder, Lifecycle, Weighter};
 use tokio::sync::OnceCell;
+use web_time::Instant;
 
 use crate::layer::vector_tile_layer::tile_provider::VtStyleId;
+use crate::layer::vector_tile_layer::tile_provider::loader::TileLoadError;
 use crate::render::PackedBundle;
 use crate::render::render_bundle::RenderBundle;
 use crate::tile_schema::TileIndex;
@@ -19,7 +21,7 @@ const AVG_TILE_SIZE: usize = 2 * 2usize.pow(20);
 #[derive(Debug, Clone)]
 pub enum MvtTileState {
     Loaded(Arc<MvtTile>),
-    Error(),
+    Error(TileLoadError),
 }
 
 #[derive(Clone)]
@@ -27,7 +29,10 @@ pub enum PreparedTileState {
     Loading,
     Loaded(Arc<RenderBundle>),
     Packed(Arc<dyn PackedBundle>),
-    Error,
+    Error {
+        retry_at: Option<Instant>,
+        retry_count: u8,
+    },
 }
 
 impl Debug for PreparedTileState {
@@ -36,7 +41,14 @@ impl Debug for PreparedTileState {
             PreparedTileState::Loading => write!(f, "PreparedTileState::Loading"),
             PreparedTileState::Loaded(_) => write!(f, "PreparedTileState::Loaded"),
             PreparedTileState::Packed(_) => write!(f, "PreparedTileState::Packed"),
-            PreparedTileState::Error => write!(f, "PreparedTileState::Error"),
+            PreparedTileState::Error {
+                retry_at,
+                retry_count,
+            } => f
+                .debug_struct("PreparedTileState::Error")
+                .field("retry_at", retry_at)
+                .field("retry_count", retry_count)
+                .finish(),
         }
     }
 }
@@ -123,8 +135,27 @@ impl TileStore {
     }
 
     pub fn contains(&self, tile_index: TileIndex, style_id: VtStyleId) -> bool {
-        self.visible.contains_key(&(tile_index, style_id))
-            || self.processed.peek(&(tile_index, style_id)).is_some()
+        self.visible
+            .get(&(tile_index, style_id))
+            .or_else(|| self.processed.peek(&(tile_index, style_id)))
+            .is_some_and(|entry| match &entry.prepared_tile {
+                PreparedTileState::Error {
+                    retry_at: Some(retry_at),
+                    ..
+                } => *retry_at > Instant::now(),
+                _ => true,
+            })
+    }
+
+    pub fn retry_count(&self, tile_index: TileIndex, style_id: VtStyleId) -> u8 {
+        self.visible
+            .get(&(tile_index, style_id))
+            .or_else(|| self.processed.peek(&(tile_index, style_id)))
+            .map(|entry| match &entry.prepared_tile {
+                PreparedTileState::Error { retry_count, .. } => *retry_count,
+                _ => 0,
+            })
+            .unwrap_or(0)
     }
 
     pub fn start_loading_tile(
@@ -136,6 +167,12 @@ impl TileStore {
             .mvt_tiles
             .get(&index)
             .and_then(|v| v.upgrade())
+            .filter(|cell| {
+                !matches!(
+                    cell.get(),
+                    Some(MvtTileState::Error(TileLoadError::Network))
+                )
+            })
             .unwrap_or_default();
         self.mvt_tiles.insert(index, Arc::downgrade(&tile_cell));
 
@@ -258,7 +295,7 @@ impl TileStore {
                     abort.abort();
                 }
                 match entry.prepared_tile {
-                    PreparedTileState::Packed(_) | PreparedTileState::Error => {
+                    PreparedTileState::Packed(_) | PreparedTileState::Error { .. } => {
                         self.insert_entry(key.0, key.1, entry)
                     }
                     _ => {

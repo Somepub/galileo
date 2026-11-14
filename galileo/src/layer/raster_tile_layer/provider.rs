@@ -4,8 +4,8 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use bytes::Bytes;
 use crate::maybe_sync::{MaybeSend, MaybeSync};
+use bytes::Bytes;
 use parking_lot::Mutex;
 use quick_cache::{Weighter, sync::Cache};
 use tokio::sync::watch;
@@ -40,16 +40,16 @@ const RENDERED_TILE_CACHE_BYTES: u64 = 96 * 1024 * 1024;
 const RENDERED_TILE_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
-const MAX_CONCURRENT_TILE_LOADS: usize = 8;
+pub(crate) const MAX_CONCURRENT_TILE_LOADS: usize = 8;
 
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-const MAX_CONCURRENT_TILE_LOADS: usize = 16;
+pub(crate) const MAX_CONCURRENT_TILE_LOADS: usize = 16;
 
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
-const MAX_FALLBACK_TILE_LOADS: usize = 1;
+const MAX_FALLBACK_TILE_LOADS: usize = 2;
 
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-const MAX_FALLBACK_TILE_LOADS: usize = 2;
+const MAX_FALLBACK_TILE_LOADS: usize = 4;
 
 fn increment_below(counter: &AtomicUsize, limit: usize) -> bool {
     let mut current = counter.load(Ordering::Acquire);
@@ -552,6 +552,29 @@ impl RasterTileProvider {
 
     fn needs_load(&self, index: WrappingTileIndex, now: Instant) -> bool {
         let tiles = self.tile_cache.lock();
+        if self
+            .tile_images
+            .lock()
+            .get(&TileIndex::from(index))
+            .is_some()
+        {
+            if matches!(tiles.get(&index), Some(TileState::Rendered(_))) {
+                return false;
+            }
+            let loading = match tiles.get(&index) {
+                Some(TileState::Loading {
+                    request_id, cancel, ..
+                }) => Some((request_id, cancel)),
+                _ => None,
+            };
+            if let Some((request_id, cancel)) = loading {
+                cancel.send_replace(true);
+                self.remove_in_flight(index, request_id);
+            }
+            tiles.insert(index, TileState::Loaded);
+            return false;
+        }
+
         match tiles.get(&index) {
             Some(TileState::Loading { cancel, .. }) => *cancel.borrow(),
             Some(TileState::Loaded) => self

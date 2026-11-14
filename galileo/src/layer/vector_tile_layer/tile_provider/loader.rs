@@ -10,6 +10,7 @@ use crate::platform::PlatformService;
 use crate::tile_schema::TileIndex;
 
 /// Error that can occur when trying to load a vector tile.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum TileLoadError {
     /// Could not connect to the remote server.
     Network,

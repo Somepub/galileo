@@ -15,7 +15,7 @@ use crate::tile_schema::WrappingTileIndex;
 const DEFAULT_FADE_IN_DURATION: Duration = Duration::from_millis(0);
 
 #[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_FADE_IN_DURATION: Duration = Duration::from_millis(300);
+const DEFAULT_FADE_IN_DURATION: Duration = Duration::from_millis(0);
 
 #[cfg(target_os = "android")]
 const DISPLAYED_FALLBACK_BYTES: u64 = 32 * 1024 * 1024;
