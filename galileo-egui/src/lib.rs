@@ -40,6 +40,16 @@ impl EguiMapOptions {
 
 impl Default for EguiMapOptions {
     fn default() -> Self {
+        #[cfg(target_os = "android")]
+        {
+            Self {
+                horizon_options: Some(HorizonOptions::default()),
+                render_scale: 0.8,
+                antialiasing: false,
+            }
+        }
+
+        #[cfg(not(target_os = "android"))]
         Self {
             horizon_options: Some(HorizonOptions::default()),
             render_scale: 1.0,

@@ -93,7 +93,7 @@ impl Layer for VectorTileLayer {
             .pack_tiles(&to_pack, self.style_id, canvas);
         let requires_redraw = self
             .displayed_tiles
-            .update_displayed_tiles(exact_indices, self.style_id);
+            .update_displayed_tiles(&exact_indices, self.style_id);
 
         let Some(background_bundle) = self.create_background_bundle(view, canvas) else {
             // View is impossible to render

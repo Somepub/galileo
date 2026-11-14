@@ -24,7 +24,7 @@ use wgpu::{
 };
 
 use super::render_bundle::screen_set::{RenderSetState, ScreenSetData};
-use super::{BundleToDraw, Canvas, PackedBundle, RenderOptions};
+use super::{BundleSlice, BundleSource, Canvas, PackedBundle, RenderOptions};
 use crate::Color;
 use crate::decoded_image::DecodedImage;
 use crate::error::GalileoError;
@@ -167,6 +167,66 @@ pub struct WgpuRenderer {
     texture_trim_counter: AtomicUsize,
     gpu_timing: Option<Mutex<GpuTiming>>,
     gpu_timing_frame_counter: AtomicUsize,
+    instance_buffers: Mutex<InstanceBufferPool>,
+    last_render_cpu_ms: AtomicU64,
+    frame_bundle_count: AtomicUsize,
+    frame_draw_batch_count: AtomicUsize,
+    frame_resolve_count: AtomicUsize,
+}
+
+#[derive(Default)]
+struct InstanceBufferPool {
+    display: Vec<Buffer>,
+    screen: Vec<Buffer>,
+    display_instances: Vec<DisplayInstance>,
+    screen_instances: Vec<DisplayInstance>,
+}
+
+impl InstanceBufferPool {
+    fn write(
+        buffers: &mut Vec<Buffer>,
+        index: usize,
+        device: &Device,
+        queue: &Queue,
+        data: &[u8],
+    ) -> Buffer {
+        let size = (data.len() as u64).max(4);
+        while buffers.len() <= index {
+            buffers.push(device.create_buffer(&BufferDescriptor {
+                label: Some("Map instance buffer"),
+                size,
+                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+
+        if buffers[index].size() < size {
+            let capacity = size.max(buffers[index].size().saturating_mul(2));
+            buffers[index] = device.create_buffer(&BufferDescriptor {
+                label: Some("Map instance buffer"),
+                size: capacity,
+                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+
+        queue.write_buffer(&buffers[index], 0, data);
+        buffers[index].clone()
+    }
+
+    fn write_display(
+        &mut self,
+        index: usize,
+        device: &Device,
+        queue: &Queue,
+        data: &[u8],
+    ) -> Buffer {
+        Self::write(&mut self.display, index, device, queue, data)
+    }
+
+    fn write_screen(&mut self, device: &Device, queue: &Queue, data: &[u8]) -> Buffer {
+        Self::write(&mut self.screen, 0, device, queue, data)
+    }
 }
 
 struct GpuTiming {
@@ -282,6 +342,11 @@ impl WgpuRenderer {
             texture_trim_counter: AtomicUsize::new(0),
             gpu_timing,
             gpu_timing_frame_counter: AtomicUsize::new(0),
+            instance_buffers: Mutex::default(),
+            last_render_cpu_ms: AtomicU64::new(0),
+            frame_bundle_count: AtomicUsize::new(0),
+            frame_draw_batch_count: AtomicUsize::new(0),
+            frame_resolve_count: AtomicUsize::new(0),
         })
     }
 
@@ -480,6 +545,11 @@ impl WgpuRenderer {
             texture_trim_counter: AtomicUsize::new(0),
             gpu_timing,
             gpu_timing_frame_counter: AtomicUsize::new(0),
+            instance_buffers: Mutex::default(),
+            last_render_cpu_ms: AtomicU64::new(0),
+            frame_bundle_count: AtomicUsize::new(0),
+            frame_draw_batch_count: AtomicUsize::new(0),
+            frame_resolve_count: AtomicUsize::new(0),
         };
         renderer.init_renderer_targets(render_target);
 
@@ -512,6 +582,11 @@ impl WgpuRenderer {
             texture_trim_counter: AtomicUsize::new(0),
             gpu_timing,
             gpu_timing_frame_counter: AtomicUsize::new(0),
+            instance_buffers: Mutex::default(),
+            last_render_cpu_ms: AtomicU64::new(0),
+            frame_bundle_count: AtomicUsize::new(0),
+            frame_draw_batch_count: AtomicUsize::new(0),
+            frame_resolve_count: AtomicUsize::new(0),
         };
 
         renderer.init_target_texture(size);
@@ -870,6 +945,11 @@ impl WgpuRenderer {
         let Some(renderer_targets) = &self.renderer_targets else {
             return false;
         };
+        let render_started_at = web_time::Instant::now();
+        self.frame_bundle_count.store(0, AtomicOrdering::Relaxed);
+        self.frame_draw_batch_count
+            .store(0, AtomicOrdering::Relaxed);
+        self.frame_resolve_count.store(0, AtomicOrdering::Relaxed);
 
         let mut encoder = self
             .device
@@ -892,23 +972,20 @@ impl WgpuRenderer {
         };
 
         let background = self.background.to_f32_array();
-        let (target, resolve_target) = if self.antialiasing {
-            (
-                renderer_targets
-                    .multisampling_view
-                    .as_ref()
-                    .expect("multisampling target missing while antialiasing is enabled"),
-                Some(view),
-            )
+        let target = if self.antialiasing {
+            renderer_targets
+                .multisampling_view
+                .as_ref()
+                .expect("multisampling target missing while antialiasing is enabled")
         } else {
-            (view, None)
+            view
         };
         let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Render Pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 depth_slice: None,
-                resolve_target,
+                resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
                         r: background[0] as f64,
@@ -925,7 +1002,14 @@ impl WgpuRenderer {
             multiview_mask: None,
         });
 
-        self.render_map(map, view, renderer_targets, &mut encoder);
+        let mut instance_buffers = self.instance_buffers.lock();
+        self.render_map(
+            map,
+            view,
+            renderer_targets,
+            &mut encoder,
+            &mut instance_buffers,
+        );
         if timing_sample && let Some(timing) = &mut gpu_timing {
             encoder.write_timestamp(&timing.query_set, 1);
             encoder.resolve_query_set(&timing.query_set, 0..2, &timing.resolve_buffer, 0);
@@ -942,6 +1026,10 @@ impl WgpuRenderer {
             timing.map_sample();
             let _ = self.device.poll(wgpu::PollType::Poll);
         }
+        self.last_render_cpu_ms.store(
+            (render_started_at.elapsed().as_secs_f64() * 1000.0).to_bits(),
+            AtomicOrdering::Relaxed,
+        );
         true
     }
 
@@ -967,13 +1055,32 @@ impl WgpuRenderer {
         texture_view: &TextureView,
         renderer_targets: &RendererTargets,
         encoder: &mut wgpu::CommandEncoder,
+        instance_buffers: &mut InstanceBufferPool,
     ) {
         let view = map.view();
 
-        let Some(mut canvas) =
-            WgpuCanvas::new(self, renderer_targets, texture_view, view.clone(), encoder)
-        else {
+        let Some(mut canvas) = WgpuCanvas::new(
+            self,
+            renderer_targets,
+            texture_view,
+            view.clone(),
+            encoder,
+            instance_buffers,
+        ) else {
             log::warn!("Layer cannot be rendered to the map view.");
+            if self.antialiasing {
+                self.frame_resolve_count
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+                resolve_multisampled_view(
+                    encoder,
+                    renderer_targets
+                        .multisampling_view
+                        .as_ref()
+                        .expect("multisampling target missing while antialiasing is enabled"),
+                    texture_view,
+                    StoreOp::Store,
+                );
+            }
             return;
         };
 
@@ -986,6 +1093,7 @@ impl WgpuRenderer {
             map.redraw();
         }
 
+        canvas.finish_render();
         drop(canvas);
         self.draw_horizon(view, renderer_targets, texture_view, encoder);
     }
@@ -1111,17 +1219,7 @@ impl WgpuRenderer {
             })
             .unwrap_or_default();
         let gpu_image_bytes = LIVE_GPU_IMAGE_BYTES.load(AtomicOrdering::Relaxed);
-        let (map_gpu_render_ms, map_gpu_sample_count) = self
-            .gpu_timing
-            .as_ref()
-            .map(|timing| {
-                let timing = timing.lock();
-                (
-                    *timing.last_render_ms.lock(),
-                    timing.sample_count.load(AtomicOrdering::Relaxed),
-                )
-            })
-            .unwrap_or_default();
+        let (map_gpu_render_ms, map_gpu_sample_count) = self.gpu_timing();
         WgpuRendererStats {
             texture_entries: textures.len(),
             live_texture_entries: textures
@@ -1135,6 +1233,30 @@ impl WgpuRenderer {
             map_gpu_render_ms,
             map_gpu_sample_count,
         }
+    }
+
+    #[allow(missing_docs)]
+    pub fn gpu_timing(&self) -> (Option<f64>, u64) {
+        self.gpu_timing
+            .as_ref()
+            .map(|timing| {
+                let timing = timing.lock();
+                (
+                    *timing.last_render_ms.lock(),
+                    timing.sample_count.load(AtomicOrdering::Relaxed),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    #[allow(missing_docs)]
+    pub fn render_workload(&self) -> (f64, usize, usize, usize) {
+        (
+            f64::from_bits(self.last_render_cpu_ms.load(AtomicOrdering::Relaxed)),
+            self.frame_draw_batch_count.load(AtomicOrdering::Relaxed),
+            self.frame_bundle_count.load(AtomicOrdering::Relaxed),
+            self.frame_resolve_count.load(AtomicOrdering::Relaxed),
+        )
     }
 
     fn get_or_create_image_texture(&self, image: &Arc<DecodedImage>) -> Arc<WgpuTexture> {
@@ -1195,10 +1317,12 @@ struct WgpuCanvas<'a> {
     view: &'a TextureView,
     map_view: MapView,
     encoder: &'a mut wgpu::CommandEncoder,
+    instance_buffers: &'a mut InstanceBufferPool,
     display_instances: Vec<DisplayInstance>,
     screen_instances: Vec<DisplayInstance>,
-
     screen_sets: Vec<(Arc<Mutex<WgpuScreenSet>>, f32, Vector2<f32>)>,
+    display_buffer_index: usize,
+    multisample_dirty: bool,
 }
 
 impl<'a> WgpuCanvas<'a> {
@@ -1208,6 +1332,7 @@ impl<'a> WgpuCanvas<'a> {
         view: &'a TextureView,
         map_view: MapView,
         encoder: &'a mut wgpu::CommandEncoder,
+        instance_buffers: &'a mut InstanceBufferPool,
     ) -> Option<Self> {
         let rotation_mtx = Rotation3::new(Vector3::new(
             map_view.rotation_x(),
@@ -1230,17 +1355,70 @@ impl<'a> WgpuCanvas<'a> {
             }]),
         );
 
+        let display_instances = std::mem::take(&mut instance_buffers.display_instances);
+        let screen_instances = std::mem::take(&mut instance_buffers.screen_instances);
+
         Some(Self {
             renderer,
             renderer_targets,
             view,
             map_view,
             encoder,
-            display_instances: Vec::new(),
-            screen_instances: Vec::new(),
+            instance_buffers,
+            display_instances,
+            screen_instances,
             screen_sets: vec![],
+            display_buffer_index: 0,
+            multisample_dirty: renderer.antialiasing,
         })
     }
+
+    fn resolve_multisample_if_needed(&mut self, store: StoreOp) {
+        if !self.multisample_dirty {
+            return;
+        }
+
+        let Some(multisampling_view) = &self.renderer_targets.multisampling_view else {
+            return;
+        };
+        resolve_multisampled_view(self.encoder, multisampling_view, self.view, store);
+        self.multisample_dirty = false;
+        self.renderer
+            .frame_resolve_count
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    fn finish_render(&mut self) {
+        self.resolve_multisample_if_needed(StoreOp::Store);
+        self.display_instances.clear();
+        self.screen_instances.clear();
+        self.instance_buffers.display_instances = std::mem::take(&mut self.display_instances);
+        self.instance_buffers.screen_instances = std::mem::take(&mut self.screen_instances);
+    }
+}
+
+fn resolve_multisampled_view(
+    encoder: &mut wgpu::CommandEncoder,
+    multisampling_view: &TextureView,
+    view: &TextureView,
+    store: StoreOp,
+) {
+    let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Map multisample resolve"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: multisampling_view,
+            depth_slice: None,
+            resolve_target: Some(view),
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
 }
 
 impl Canvas for WgpuCanvas<'_> {
@@ -1257,29 +1435,43 @@ impl Canvas for WgpuCanvas<'_> {
     }
 
     fn draw_bundles(&mut self, bundles: &[super::BundleToDraw], options: RenderOptions) {
-        if bundles.is_empty() {
+        self.draw_bundle_source(&BundleSlice::new(bundles), options);
+    }
+
+    fn draw_bundle_source(&mut self, source: &dyn BundleSource, options: RenderOptions) {
+        if source.len() == 0 {
             log::trace!("Requested drawing of 0 bundles");
             return;
         }
+        self.renderer
+            .frame_bundle_count
+            .fetch_add(source.len(), AtomicOrdering::Relaxed);
+        self.renderer
+            .frame_draw_batch_count
+            .fetch_add(1, AtomicOrdering::Relaxed);
 
         let options = RenderOptions {
             antialias: options.antialias && self.renderer.antialiasing,
         };
+        if options.antialias {
+            self.multisample_dirty = true;
+        } else {
+            self.resolve_multisample_if_needed(StoreOp::Store);
+        }
         {
-            let (view, resolve_target, depth_view) = if options.antialias {
+            let (view, depth_view) = if options.antialias {
                 (
                     self.renderer_targets
                         .multisampling_view
                         .as_ref()
                         .expect("multisampling target missing while antialiasing is enabled"),
-                    Some(self.view),
                     self.renderer_targets
                         .stencil_view_multisample
                         .as_ref()
                         .expect("multisample depth target missing while antialiasing is enabled"),
                 )
             } else {
-                (self.view, None, &self.renderer_targets.stencil_view)
+                (self.view, &self.renderer_targets.stencil_view)
             };
 
             let mut render_pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1287,7 +1479,7 @@ impl Canvas for WgpuCanvas<'_> {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     depth_slice: None,
-                    resolve_target,
+                    resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: StoreOp::Store,
@@ -1310,48 +1502,38 @@ impl Canvas for WgpuCanvas<'_> {
             });
 
             self.display_instances.clear();
-            self.display_instances.extend(bundles.iter().map(
-                |BundleToDraw {
-                     opacity, offset, ..
-                 }| DisplayInstance {
-                    opacity: *opacity,
+            source.visit(&mut |_, opacity, offset| {
+                self.display_instances.push(DisplayInstance {
+                    opacity,
                     offset: [offset.dx(), offset.dy(), 0.0],
-                },
-            ));
+                });
+            });
 
-            let display_buffer =
-                self.renderer
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: None,
-                        usage: wgpu::BufferUsages::VERTEX,
-                        contents: bytemuck::cast_slice(&self.display_instances),
-                    });
+            let display_buffer_index = self.display_buffer_index;
+            self.display_buffer_index += 1;
+            let display_buffer = self.instance_buffers.write_display(
+                display_buffer_index,
+                &self.renderer.device,
+                &self.renderer.queue,
+                bytemuck::cast_slice(&self.display_instances),
+            );
             render_pass.set_vertex_buffer(1, display_buffer.slice(..));
 
-            for (
-                index,
-                BundleToDraw {
-                    bundle,
-                    opacity,
-                    offset,
-                },
-            ) in bundles.iter().enumerate()
-            {
+            let renderer_targets = self.renderer_targets;
+            let screen_sets = &mut self.screen_sets;
+            let mut index = 0_u32;
+            source.visit(&mut |bundle, opacity, offset| {
                 if let Some(cast) = bundle.as_any().downcast_ref::<WgpuPackedBundle>() {
-                    self.renderer_targets.pipelines.render(
-                        &mut render_pass,
-                        cast,
-                        options,
-                        index as u32,
-                    );
+                    renderer_targets
+                        .pipelines
+                        .render(&mut render_pass, cast, options, index);
 
                     for screen_set in &cast.screen_sets {
-                        self.screen_sets
-                            .push((screen_set.clone(), *opacity, *offset));
+                        screen_sets.push((screen_set.clone(), opacity, offset));
                     }
                 }
-            }
+                index += 1;
+            });
         }
     }
 
@@ -1489,22 +1671,31 @@ impl Canvas for WgpuCanvas<'_> {
                 .then(a.3.cmp(&b.3))
         });
 
+        if filtered_sets.is_empty() {
+            return false;
+        }
+        self.renderer
+            .frame_draw_batch_count
+            .fetch_add(1, AtomicOrdering::Relaxed);
+
         let mut is_animating = false;
         {
-            let (view, resolve_target, depth_view) = if self.renderer.antialiasing {
+            if self.renderer.antialiasing {
+                self.multisample_dirty = true;
+            }
+            let (view, depth_view) = if self.renderer.antialiasing {
                 (
                     self.renderer_targets
                         .multisampling_view
                         .as_ref()
                         .expect("multisampling target missing while antialiasing is enabled"),
-                    Some(self.view),
                     self.renderer_targets
                         .stencil_view_multisample
                         .as_ref()
                         .expect("multisample depth target missing while antialiasing is enabled"),
                 )
             } else {
-                (self.view, None, &self.renderer_targets.stencil_view)
+                (self.view, &self.renderer_targets.stencil_view)
             };
 
             let mut render_pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1512,7 +1703,7 @@ impl Canvas for WgpuCanvas<'_> {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     depth_slice: None,
-                    resolve_target,
+                    resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: StoreOp::Store,
@@ -1588,14 +1779,11 @@ impl Canvas for WgpuCanvas<'_> {
                     }
                 }));
 
-            let display_buffer =
-                self.renderer
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: None,
-                        usage: wgpu::BufferUsages::VERTEX,
-                        contents: bytemuck::cast_slice(&self.screen_instances),
-                    });
+            let display_buffer = self.instance_buffers.write_screen(
+                &self.renderer.device,
+                &self.renderer.queue,
+                bytemuck::cast_slice(&self.screen_instances),
+            );
 
             render_pass.set_vertex_buffer(1, display_buffer.slice(..));
 

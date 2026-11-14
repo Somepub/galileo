@@ -11,7 +11,7 @@ use provider::{RasterTileProvider, TileLoadRequest};
 use web_time::Duration;
 
 use super::Layer;
-use super::tiles::TilesContainer;
+use super::tiles::{TileBundleSource, TilesContainer};
 use crate::layer::attribution::Attribution;
 use crate::messenger::Messenger;
 use crate::render::{BundleToDraw, Canvas, RenderOptions};
@@ -130,9 +130,7 @@ impl RasterTileLayer {
             return Vec::new();
         };
 
-        let mut indices = tile_iter.collect::<Vec<_>>();
-        self.prioritize_center_tiles(&mut indices, view);
-        indices
+        tile_iter.collect()
     }
 
     fn prioritize_center_tiles(&self, indices: &mut [WrappingTileIndex], view: &MapView) {
@@ -407,7 +405,7 @@ impl Layer for RasterTileLayer {
 
         let requires_redraw = self
             .tile_container
-            .update_displayed_tiles(exact_indices.clone(), ());
+            .update_displayed_tiles(&exact_indices, ());
 
         let exact_z = exact_indices[0].z;
         let exact_missing = self.exact_tiles_missing(&exact_indices);
@@ -426,12 +424,10 @@ impl Layer for RasterTileLayer {
         }
 
         let displayed_tiles = self.tile_container.tiles.lock();
-        let to_render: Vec<_> = displayed_tiles
-            .values()
-            .map(|v| BundleToDraw::new(&*v.bundle, v.opacity, Vector2::default()))
-            .collect();
-
-        canvas.draw_bundles(&to_render, RenderOptions::default());
+        canvas.draw_bundle_source(
+            &TileBundleSource::new(&displayed_tiles),
+            RenderOptions::default(),
+        );
 
         if requires_redraw || needs_more_exact_pack_frames || needs_more_fallback_pack_frames {
             self.request_redraw();
@@ -439,14 +435,19 @@ impl Layer for RasterTileLayer {
     }
 
     fn prepare(&self, view: &MapView) {
-        let exact_indices = self.visible_tile_indices(view);
+        let mut exact_indices = self.visible_tile_indices(view);
 
         if exact_indices.is_empty() {
             return;
         }
 
         let exact_z = exact_indices[0].z;
-        let fallback_indices = if self.exact_tiles_missing(&exact_indices) {
+        let exact_missing = self.exact_tiles_missing(&exact_indices);
+        if exact_missing {
+            self.prioritize_center_tiles(&mut exact_indices, view);
+        }
+
+        let fallback_indices = if exact_missing {
             self.fallback_tile_indices(view, exact_z)
         } else {
             Vec::new()

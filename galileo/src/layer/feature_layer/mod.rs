@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
 
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 use galileo_types::cartesian::{
     CartesianPoint2d, NewCartesianPoint2d, NewCartesianPoint3d, Point2, Point3, Rect,
 };
@@ -13,7 +14,6 @@ use galileo_types::geo::impls::projection::{AddDimensionProjection, IdentityProj
 use galileo_types::geo::{ChainProjection, Crs, InvertedProjection, NewGeoPoint, Projection};
 use galileo_types::geometry::{CartesianGeometry2d, Geometry};
 use galileo_types::geometry_type::{CartesianSpace2d, CartesianSpace3d, GeoSpace2d};
-use crate::maybe_sync::{MaybeSend, MaybeSync};
 use num_traits::AsPrimitive;
 use parking_lot::{Mutex, RwLock};
 
@@ -274,8 +274,8 @@ where
 
         store.pack(canvas);
 
-        canvas.draw_bundles(
-            &store.packed(),
+        canvas.draw_bundle_source(
+            &*store,
             RenderOptions {
                 antialias: self.options.use_antialiasing,
             },
