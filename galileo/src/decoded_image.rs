@@ -115,6 +115,17 @@ impl DecodedImage {
     pub fn size(&self) -> Size<u32> {
         Size::new(self.width(), self.height())
     }
+
+    /// Return the RGBA pixels when this image is backed by a raw bitmap.
+    ///
+    /// Images backed by a browser `ImageBitmap` do not expose pixel bytes.
+    pub fn as_raw(&self) -> Option<&[u8]> {
+        match &self.0 {
+            DecodedImageType::Bitmap { bytes, .. } => Some(bytes),
+            #[cfg(target_arch = "wasm32")]
+            DecodedImageType::JsImageBitmap { .. } => None,
+        }
+    }
 }
 
 impl DecodedImageType {
