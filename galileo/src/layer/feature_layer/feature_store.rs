@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ahash::{HashMap, HashMapExt};
 use crate::maybe_sync::{MaybeSend, MaybeSync};
+use ahash::{HashMap, HashMapExt};
 
 use short_uuid::ShortUuid;
 use uuid::Uuid;

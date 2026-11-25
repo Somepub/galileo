@@ -18,7 +18,7 @@ use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::layer::attribution::Attribution;
 use galileo::layer::raster_tile_layer::RasterTileLayer;
 use galileo::render::WgpuRenderer;
-use galileo::{Map, MapReadGuard, MapWriteGuard, Messenger, SharedMap};
+use galileo::{Map, MapReadGuard, MapView, MapWriteGuard, Messenger, SharedMap};
 
 use crate::EguiMapOptions;
 
@@ -160,6 +160,7 @@ pub struct EguiMapState {
     pending_events: Vec<egui::Event>,
     map_ready: bool,
     map_redraw_count: u64,
+    last_rendered_view: Option<MapView>,
     last_physical_size: Option<[u32; 2]>,
     pending_physical_size: Option<[u32; 2]>,
     pending_size_streak: u8,
@@ -323,6 +324,7 @@ impl EguiMapState {
             pending_events: Vec::new(),
             map_ready: true,
             map_redraw_count: 0,
+            last_rendered_view: None,
             last_physical_size: Some([renderer_size.width(), renderer_size.height()]),
             pending_physical_size: None,
             pending_size_streak: 0,
@@ -619,6 +621,11 @@ impl EguiMapState {
         self.map.read()
     }
 
+    /// Tries to return a read guard for the Galileo map without waiting for another user.
+    pub fn try_map(&self) -> Option<MapReadGuard<'_>> {
+        self.map.try_read()
+    }
+
     /// Returns a mutable reference to the Galileo map instance.
     pub fn map_mut(&self) -> MapWriteGuard<'_> {
         self.map.write()
@@ -639,6 +646,11 @@ impl EguiMapState {
         &self.renderer
     }
 
+    /// Returns the view used for the currently displayed map texture.
+    pub fn last_rendered_view(&self) -> Option<&MapView> {
+        self.last_rendered_view.as_ref()
+    }
+
     /// Returns a mutable reference to the Galileo renderer.
     pub fn renderer_mut(&mut self) -> &mut WgpuRenderer {
         &mut self.renderer
@@ -656,9 +668,36 @@ impl EguiMapState {
         self.requires_redraw.store(true, Ordering::Release);
     }
 
+    /// Tries to release map and renderer caches without waiting for the map lock.
+    ///
+    /// Returns `false` when another thread currently holds the map.
+    pub fn try_trim_memory(&mut self, aggressive: bool) -> bool {
+        let Some(mut map) = self.map.try_write() else {
+            return false;
+        };
+        for layer in map.layers_mut().iter_mut() {
+            layer.trim_memory(aggressive);
+        }
+        map.redraw();
+        drop(map);
+        self.renderer.trim_textures();
+        self.requires_redraw.store(true, Ordering::Release);
+        true
+    }
+
     #[allow(missing_docs)]
     pub fn memory_stats(&self) -> EguiMapMemoryStats {
         let map = self.map.read();
+        self.memory_stats_for_map(&map)
+    }
+
+    /// Tries to collect map and renderer memory statistics without waiting for the map lock.
+    pub fn try_memory_stats(&self) -> Option<EguiMapMemoryStats> {
+        let map = self.map.try_read()?;
+        Some(self.memory_stats_for_map(&map))
+    }
+
+    fn memory_stats_for_map(&self, map: &Map) -> EguiMapMemoryStats {
         let mut stats = EguiMapMemoryStats {
             layer_count: map.layers().len(),
             ..Default::default()
@@ -759,6 +798,7 @@ impl EguiMapState {
             .render_to_texture_view(map, &self.texture_view)
         {
             self.map_redraw_count = self.map_redraw_count.saturating_add(1);
+            self.last_rendered_view = Some(map.view().clone());
         }
     }
 

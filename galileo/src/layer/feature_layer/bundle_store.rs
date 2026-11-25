@@ -145,6 +145,12 @@ impl BundleStore {
     pub(super) fn required_update(&mut self) -> UpdateType {
         std::mem::take(&mut self.required_update)
     }
+
+    pub(super) fn defer_updates(&mut self, ids: impl IntoIterator<Item = FeatureId>) {
+        for id in ids {
+            self.required_update.update_feature(id);
+        }
+    }
 }
 
 impl BundleSource for BundleStore {
