@@ -127,6 +127,8 @@ impl Map {
         };
 
         let now = SystemTime::now();
+        let viewport_size = self.view.size();
+        let dpi_scale_factor = self.view.dpi_scale_factor();
 
         let k = now
             .duration_since(animation.start_time)
@@ -140,9 +142,16 @@ impl Map {
                 .take()
                 .expect("the value was removed unexpectedly");
 
-            self.view = animation.end_view;
+            self.view = animation
+                .end_view
+                .with_size(viewport_size)
+                .with_dpi_scale_factor(dpi_scale_factor);
         } else {
-            self.view = animation.start_view.interpolate(&animation.end_view, k);
+            self.view = animation
+                .start_view
+                .interpolate(&animation.end_view, k)
+                .with_size(viewport_size)
+                .with_dpi_scale_factor(dpi_scale_factor);
         }
 
         self.redraw();
@@ -158,6 +167,9 @@ impl Map {
 
     /// Request a gradual change of the map view to the specified view.
     pub fn animate_to(&mut self, target: MapView, duration: Duration) {
+        let target = target
+            .with_size(self.view.size())
+            .with_dpi_scale_factor(self.view.dpi_scale_factor());
         self.animation = Some(AnimationParameters {
             start_view: self.view.clone(),
             end_view: target,
@@ -180,5 +192,42 @@ impl Map {
     /// Removes the current messenger from the map.
     pub fn clear_messenger(&mut self) {
         self.messenger = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galileo_types::cartesian::Size;
+    use galileo_types::latlon;
+
+    #[test]
+    fn resize_during_camera_animation_keeps_current_viewport() {
+        let mut map = MapBuilder::default()
+            .with_position(latlon!(59.4, 24.7))
+            .with_z_level(8)
+            .build();
+        map.set_size(Size::new(400.0, 800.0));
+        map.set_view(map.view().clone().with_dpi_scale_factor(2.0));
+
+        let target = map
+            .view()
+            .clone()
+            .with_position(&latlon!(48.8, 2.3))
+            .with_resolution(map.view().resolution() * 0.5);
+        map.animate_to(target, Duration::from_secs(10));
+        map.set_size(Size::new(720.0, 900.0));
+
+        let animation = map.animation.as_mut().expect("animation was created");
+        animation.start_time = SystemTime::now() - Duration::from_secs(5);
+        map.animate();
+        assert_eq!(map.view().size(), Size::new(720.0, 900.0));
+        assert_eq!(map.view().dpi_scale_factor(), 2.0);
+
+        let animation = map.animation.as_mut().expect("animation is still active");
+        animation.start_time = SystemTime::now() - Duration::from_secs(11);
+        map.animate();
+        assert_eq!(map.view().size(), Size::new(720.0, 900.0));
+        assert_eq!(map.view().dpi_scale_factor(), 2.0);
     }
 }

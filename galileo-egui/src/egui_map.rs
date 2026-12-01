@@ -169,6 +169,30 @@ pub struct EguiMapState {
     render_scale: f32,
 }
 
+#[derive(Clone, Copy)]
+struct MapInputViewport {
+    rect: egui::Rect,
+    width: f64,
+    height: f64,
+}
+
+impl MapInputViewport {
+    fn new(rect: egui::Rect, size: Size) -> Self {
+        Self {
+            rect,
+            width: size.width(),
+            height: size.height(),
+        }
+    }
+
+    fn map_position(self, position: egui::Pos2) -> Point2 {
+        Point2::new(
+            f64::from((position.x - self.rect.left()) / self.rect.width().max(1.0)) * self.width,
+            f64::from((position.y - self.rect.top()) / self.rect.height().max(1.0)) * self.height,
+        )
+    }
+}
+
 #[allow(missing_docs)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EguiMapMemoryStats {
@@ -355,6 +379,12 @@ impl EguiMapState {
 
         let (rect, response) = ui.allocate_exact_size(logical_size, Sense::click_and_drag());
 
+        let renderer_size = self.renderer.size().cast::<f32>();
+        let (input_map_rect, aspect_mismatch) = fitted_map_rect(rect, renderer_size);
+        if aspect_mismatch {
+            self.map_ready = false;
+        }
+
         let logical_for_resize = if cfg!(target_os = "android") {
             rect.size()
         } else {
@@ -387,33 +417,37 @@ impl EguiMapState {
             self.pending_size_streak = 0;
             false
         } else if cfg!(target_os = "android") {
-            let new_size = [physical_w, physical_h];
-
-            let big_enough = new_size[0] >= 200 && new_size[1] >= 200;
-
-            if !big_enough {
-                self.pending_physical_size = None;
-                self.pending_size_streak = 0;
-                false
+            if aspect_mismatch {
+                true
             } else {
-                if self.pending_physical_size == Some(new_size) {
-                    self.pending_size_streak = self.pending_size_streak.saturating_add(1);
-                } else {
-                    self.pending_physical_size = Some(new_size);
-                    self.pending_size_streak = 1;
-                }
+                let new_size = [physical_w, physical_h];
 
-                let stable = self.pending_size_streak >= 2;
-                let changed = self.last_physical_size != Some(new_size);
+                let big_enough = new_size[0] >= 200 && new_size[1] >= 200;
 
-                if stable && changed {
-                    true
-                } else {
-                    if changed {
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(16));
-                    }
+                if !big_enough {
+                    self.pending_physical_size = None;
+                    self.pending_size_streak = 0;
                     false
+                } else {
+                    if self.pending_physical_size == Some(new_size) {
+                        self.pending_size_streak = self.pending_size_streak.saturating_add(1);
+                    } else {
+                        self.pending_physical_size = Some(new_size);
+                        self.pending_size_streak = 1;
+                    }
+
+                    let stable = self.pending_size_streak >= 2;
+                    let changed = self.last_physical_size != Some(new_size);
+
+                    if stable && changed {
+                        true
+                    } else {
+                        if changed {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(16));
+                        }
+                        false
+                    }
                 }
             }
         } else {
@@ -493,14 +527,17 @@ impl EguiMapState {
 
             append_pending_events(&mut self.pending_events, events);
 
-            if !self.pending_events.is_empty() {
+            if !self.pending_events.is_empty() && self.map_ready && !aspect_mismatch {
                 let events = std::mem::take(&mut self.pending_events);
                 if let Some(mut map) = map_handle.try_write() {
-                    self.process_events(&mut map, &events, [-rect.left(), -rect.top()]);
+                    let input_viewport = MapInputViewport::new(input_map_rect, map.view().size());
+                    self.process_events(&mut map, &events, input_viewport);
                 } else {
                     self.pending_events = events;
                     ui.ctx().request_repaint();
                 }
+            } else if !self.pending_events.is_empty() {
+                ui.ctx().request_repaint();
             }
         }
 
@@ -557,25 +594,16 @@ impl EguiMapState {
         }
 
         let renderer_size = self.renderer.size().cast::<f32>();
-        let texture_aspect = renderer_size.width() / renderer_size.height().max(1.0);
-        let rect_aspect = rect.width() / rect.height().max(1.0);
-        let map_rect =
-            if cfg!(target_os = "android") && (texture_aspect - rect_aspect).abs() > 0.005 {
-                let size = if texture_aspect > rect_aspect {
-                    Vec2::new(rect.width(), rect.width() / texture_aspect)
-                } else {
-                    Vec2::new(rect.height() * texture_aspect, rect.height())
-                };
-                egui::Rect::from_center_size(rect.center(), size)
-            } else {
-                rect
-            };
-
-        Image::new(ImageSource::Texture(SizedTexture::new(
-            self.texture_id,
-            Vec2::new(renderer_size.width(), renderer_size.height()),
-        )))
-        .paint_at(ui, map_rect);
+        let (map_rect, aspect_mismatch) = fitted_map_rect(rect, renderer_size);
+        if self.map_ready && !aspect_mismatch {
+            Image::new(ImageSource::Texture(SizedTexture::new(
+                self.texture_id,
+                Vec2::new(renderer_size.width(), renderer_size.height()),
+            )))
+            .paint_at(ui, map_rect);
+        } else {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn collect_attributions(&self, map: &Map) -> Option<Vec<Attribution>> {
@@ -802,7 +830,7 @@ impl EguiMapState {
         }
     }
 
-    fn process_events(&mut self, map: &mut Map, events: &[Event], offset: [f32; 2]) {
+    fn process_events(&mut self, map: &mut Map, events: &[Event], viewport: MapInputViewport) {
         let touch_input = cfg!(target_arch = "wasm32") || cfg!(target_os = "android");
         let contains_touch = events
             .iter()
@@ -855,7 +883,7 @@ impl EguiMapState {
                     }
                     _ => {
                         self.touch_positions
-                            .insert(id.0, Self::local_pointer_position(*pos, offset));
+                            .insert(id.0, viewport.map_position(*pos));
                     }
                 }
             }
@@ -882,7 +910,7 @@ impl EguiMapState {
 
                 pending_touch_moves.push(TouchEvent {
                     touch_id: id.0,
-                    position: Self::local_pointer_position(*pos, offset),
+                    position: viewport.map_position(*pos),
                 });
                 continue;
             }
@@ -912,13 +940,11 @@ impl EguiMapState {
             // pointer state in sync before changing the button state; otherwise a click after
             // moving the cursor can be interpreted as a drag from the previous click position.
             if let Event::PointerButton { pos, .. } = event {
-                self.event_processor.handle(
-                    RawUserEvent::PointerMoved(Self::local_pointer_position(*pos, offset)),
-                    map,
-                );
+                self.event_processor
+                    .handle(RawUserEvent::PointerMoved(viewport.map_position(*pos)), map);
             }
 
-            if let Some(raw_event) = Self::convert_event(event, offset) {
+            if let Some(raw_event) = Self::convert_event(event, viewport) {
                 self.event_processor.handle(raw_event, map);
             }
         }
@@ -959,14 +985,7 @@ impl EguiMapState {
         }
     }
 
-    fn local_pointer_position(position: egui::Pos2, offset: [f32; 2]) -> Point2 {
-        Point2::new(
-            (position.x + offset[0]) as f64,
-            (position.y + offset[1]) as f64,
-        )
-    }
-
-    fn convert_event(event: &Event, offset: [f32; 2]) -> Option<RawUserEvent> {
+    fn convert_event(event: &Event, viewport: MapInputViewport) -> Option<RawUserEvent> {
         match event {
             Event::PointerButton {
                 button, pressed, ..
@@ -983,9 +1002,9 @@ impl EguiMapState {
                     false => RawUserEvent::ButtonReleased(button),
                 })
             }
-            Event::PointerMoved(position) => Some(RawUserEvent::PointerMoved(
-                Self::local_pointer_position(*position, offset),
-            )),
+            Event::PointerMoved(position) => {
+                Some(RawUserEvent::PointerMoved(viewport.map_position(*position)))
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Event::MouseWheel { delta, unit, .. } => {
                 let zoom = match unit {
@@ -1028,7 +1047,7 @@ impl EguiMapState {
             } => {
                 let event = TouchEvent {
                     touch_id: id.0,
-                    position: Self::local_pointer_position(*pos, offset),
+                    position: viewport.map_position(*pos),
                 };
 
                 match phase {
@@ -1056,6 +1075,23 @@ fn append_pending_events(pending: &mut Vec<egui::Event>, events: Vec<egui::Event
             pending.push(event);
         }
     }
+}
+
+fn fitted_map_rect(rect: egui::Rect, texture_size: Size<f32>) -> (egui::Rect, bool) {
+    let texture_aspect = texture_size.width() / texture_size.height().max(1.0);
+    let rect_aspect = rect.width() / rect.height().max(1.0);
+    let aspect_mismatch =
+        cfg!(target_os = "android") && (texture_aspect - rect_aspect).abs() > 0.005;
+    if !aspect_mismatch {
+        return (rect, false);
+    }
+
+    let size = if texture_aspect > rect_aspect {
+        Vec2::new(rect.width(), rect.width() / texture_aspect)
+    } else {
+        Vec2::new(rect.height() * texture_aspect, rect.height())
+    };
+    (egui::Rect::from_center_size(rect.center(), size), true)
 }
 
 impl Drop for EguiMapState {
