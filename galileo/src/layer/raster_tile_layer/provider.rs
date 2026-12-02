@@ -16,6 +16,7 @@ use crate::decoded_image::DecodedImage;
 use crate::error::GalileoError;
 use crate::layer::data_provider::{PersistentCacheController, UrlSource};
 use crate::layer::tiles::TileProvider;
+use crate::platform;
 use crate::platform::PlatformService;
 use crate::render::render_bundle::RenderBundle;
 use crate::render::{Canvas, ImagePaint, PackedBundle};
@@ -161,7 +162,7 @@ impl RestTileLoader {
             super::log_slow_tile_stage("cache_read", started.elapsed(), index);
             let cached = cached_result?;
             if let Some(data) = cached {
-                if data.len() <= crate::platform::MAX_TILE_DOWNLOAD_BYTES {
+                if data.len() <= platform::MAX_TILE_DOWNLOAD_BYTES {
                     log::trace!(
                         "Tile cache hit z={} x={} y={} bytes={}",
                         index.z,
@@ -198,9 +199,7 @@ impl RestTileLoader {
 
         log::trace!("Loading {url}");
         let started = Instant::now();
-        let result = crate::platform::instance()
-            .load_tile_bytes_from_url(&url)
-            .await;
+        let result = platform::instance().load_tile_bytes_from_url(&url).await;
         super::log_slow_tile_stage("download", started.elapsed(), index);
         let data = result?;
 
@@ -222,7 +221,7 @@ impl RasterTileLoader for RestTileLoader {
     async fn load(&self, index: TileIndex) -> Result<DecodedImage, GalileoError> {
         let bytes = self.download_tile(index).await?;
         let started = Instant::now();
-        let result = crate::platform::instance().decode_tile_image(bytes).await;
+        let result = platform::instance().decode_tile_image(bytes).await;
         super::log_slow_tile_stage("decode", started.elapsed(), index);
         if result.is_err()
             && let Some(cache) = &self.cache
@@ -740,24 +739,21 @@ impl TileProvider<()> for RasterTileProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::{BundleToDraw, RenderOptions};
     use crate::tile_schema::TileSchemaBuilder;
+    use galileo_types::cartesian::Size;
 
     #[test]
     fn evicted_decoded_image_can_be_loaded_again() {
         struct CanvasWithoutImages;
         impl Canvas for CanvasWithoutImages {
-            fn size(&self) -> galileo_types::cartesian::Size {
-                galileo_types::cartesian::Size::new(256.0, 256.0)
+            fn size(&self) -> Size {
+                Size::new(256.0, 256.0)
             }
             fn pack_bundle(&self, _: &RenderBundle) -> Box<dyn PackedBundle> {
                 panic!("an evicted image must not be packed");
             }
-            fn draw_bundles(
-                &mut self,
-                _: &[crate::render::BundleToDraw<'_>],
-                _: crate::render::RenderOptions,
-            ) {
-            }
+            fn draw_bundles(&mut self, _: &[BundleToDraw<'_>], _: RenderOptions) {}
             fn draw_screen_sets(&mut self) -> bool {
                 false
             }

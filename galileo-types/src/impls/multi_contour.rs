@@ -2,12 +2,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry_type::{GeometryType, MultiContourGeometryType};
 use crate::impls::contour::Contour;
+use crate::multi_contour;
 
 /// A set of contours.
 #[derive(Debug, Clone, Default, PartialEq, PartialOrd, Eq, Ord, Hash, Deserialize, Serialize)]
 pub struct MultiContour<P>(Vec<Contour<P>>);
 
-impl<P: Copy> crate::multi_contour::MultiContour for MultiContour<P> {
+impl<P: Copy> multi_contour::MultiContour for MultiContour<P> {
     type Contour = Contour<P>;
 
     fn contours(&self) -> impl Iterator<Item = &Self::Contour> {

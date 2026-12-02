@@ -10,6 +10,8 @@ use thiserror::Error;
 use super::font_provider::FontProvider;
 use crate::render::text::font_provider::DefaultFontProvider;
 use crate::render::text::{TextRasterizer, TextShaping, TextStyle};
+#[cfg(target_arch = "wasm32")]
+use crate::{async_runtime, platform::web::web_workers::WebWorkerService};
 
 static INSTANCE: OnceLock<TextService> = OnceLock::new();
 
@@ -96,11 +98,7 @@ impl TextService {
 
         if notify_workers {
             #[cfg(target_arch = "wasm32")]
-            crate::async_runtime::spawn(async {
-                crate::platform::web::web_workers::WebWorkerService::instance()
-                    .load_font(font_data)
-                    .await
-            });
+            async_runtime::spawn(async { WebWorkerService::instance().load_font(font_data).await });
         }
     }
 }

@@ -3,7 +3,7 @@ use web_time::Duration;
 use either::Either;
 use galileo_mvt::{MvtFeature, MvtGeometry, MvtLayer, MvtPolygon, MvtTile};
 use galileo_types::cartesian::{CartesianPoint2d, Point3, Rect, Vector2};
-use galileo_types::impls::{ClosedContour, Polygon};
+use galileo_types::impls::{ClosedContour, Contour as ImplContour, Polygon};
 use galileo_types::{Contour, MultiContour, MultiPolygon, Polygon as PolygonTrait};
 use num_traits::ToPrimitive;
 use regex::Regex;
@@ -129,7 +129,7 @@ impl VtProcessor {
                             if let Some(paint) = Self::get_line_symbol(rule, feature, expr_view) {
                                 for contour in contours.contours() {
                                     bundle.add_line(
-                                        &galileo_types::impls::Contour::new(
+                                        &ImplContour::new(
                                             contour
                                                 .iter_points()
                                                 .map(|p| Self::transform_point(&p, tile_resolution))

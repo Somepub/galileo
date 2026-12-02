@@ -9,8 +9,9 @@ use futures::future::{AbortHandle, Abortable};
 use galileo_mvt::MvtTile;
 use loader::VectorTileLoader;
 use parking_lot::RwLock;
-use processor::VectorTileProcessor;
+use processor::{TileProcessingError, VectorTileProcessor};
 
+use crate::async_runtime;
 use crate::layer::tiles::TileProvider;
 use crate::layer::vector_tile_layer::style::VectorTileStyle;
 use crate::messenger::Messenger;
@@ -133,7 +134,7 @@ impl VectorTileProvider {
         let processor = self.processor.clone();
         let data_provider = self.loader.clone();
         let messenger = self.messenger.clone();
-        crate::async_runtime::spawn(async move {
+        async_runtime::spawn(async move {
             let work = async move {
                 let tile_state = cell
                     .get_or_init(|| async { Self::download(index, data_provider).await })
@@ -307,9 +308,7 @@ impl VectorTileProvider {
                     .await
                 {
                     Ok(render_bundle) => PreparedTileState::Loaded(Arc::new(render_bundle)),
-                    Err(crate::layer::vector_tile_layer::tile_provider::processor::TileProcessingError::Internal) => {
-                        retryable_tile_error(retry_count)
-                    }
+                    Err(TileProcessingError::Internal) => retryable_tile_error(retry_count),
                     Err(error) => {
                         log::warn!("Failed to prepare vector tile {index:?}: {error:?}");
                         permanent_tile_error(retry_count)
@@ -347,7 +346,7 @@ fn permanent_tile_error(retry_count: u8) -> PreparedTileState {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn schedule_tile_retry(messenger: Arc<dyn Messenger>, retry_after: Duration) {
-    crate::async_runtime::spawn(async move {
+    async_runtime::spawn(async move {
         tokio::time::sleep(retry_after).await;
         messenger.request_redraw();
     });
@@ -374,6 +373,7 @@ fn schedule_tile_retry(messenger: Arc<dyn Messenger>, retry_after: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use galileo_types::cartesian::Size;
 
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(flavor = "multi_thread")]
@@ -406,8 +406,8 @@ mod tests {
         }
         struct TestCanvas;
         impl Canvas for TestCanvas {
-            fn size(&self) -> galileo_types::cartesian::Size {
-                galileo_types::cartesian::Size::new(1920.0, 1080.0)
+            fn size(&self) -> Size {
+                Size::new(1920.0, 1080.0)
             }
             fn pack_bundle(&self, _: &RenderBundle) -> Box<dyn PackedBundle> {
                 Box::new(Packed)
@@ -462,8 +462,8 @@ mod tests {
             count: Cell<usize>,
         }
         impl Canvas for TestCanvas {
-            fn size(&self) -> galileo_types::cartesian::Size {
-                galileo_types::cartesian::Size::new(800.0, 600.0)
+            fn size(&self) -> Size {
+                Size::new(800.0, 600.0)
             }
             fn pack_bundle(&self, _: &RenderBundle) -> Box<dyn PackedBundle> {
                 assert!(

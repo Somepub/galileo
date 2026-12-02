@@ -6,6 +6,7 @@ use galileo_mvt::MvtTile;
 
 use crate::error::GalileoError;
 use crate::layer::data_provider::{PersistentCacheController, UrlSource};
+use crate::platform;
 use crate::platform::PlatformService;
 use crate::tile_schema::TileIndex;
 
@@ -59,7 +60,7 @@ impl WebVtLoader {
             return Err(TileLoadError::DoesNotExist);
         }
 
-        let bytes = crate::platform::instance()
+        let bytes = platform::instance()
             .load_bytes_from_url(url)
             .await
             .map_err(|err| match err {

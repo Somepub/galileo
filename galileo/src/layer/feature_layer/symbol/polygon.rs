@@ -1,5 +1,6 @@
 use galileo_types::cartesian::Point3;
 use galileo_types::geometry::Geom;
+use galileo_types::impls::Polygon as ImplPolygon;
 use galileo_types::{MultiPolygon, Polygon};
 
 use crate::Color;
@@ -58,7 +59,7 @@ impl SimplePolygonSymbol {
 
     fn render_poly(
         &self,
-        polygon: &galileo_types::impls::Polygon<Point3>,
+        polygon: &ImplPolygon<Point3>,
         min_resolution: f64,
         bundle: &mut RenderBundle,
     ) {

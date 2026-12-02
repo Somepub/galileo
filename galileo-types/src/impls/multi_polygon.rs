@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry_type::{GeometryType, MultiPolygonGeometryType};
 use crate::impls::polygon::Polygon;
+use crate::multi_polygon;
 
 /// A set of polygons.
 #[derive(Debug, Clone, Default, PartialEq, PartialOrd, Eq, Ord, Hash, Deserialize, Serialize)]
@@ -23,7 +24,7 @@ impl<P> MultiPolygon<P> {
     }
 }
 
-impl<P: Copy> crate::multi_polygon::MultiPolygon for MultiPolygon<P> {
+impl<P: Copy> multi_polygon::MultiPolygon for MultiPolygon<P> {
     type Polygon = Polygon<P>;
 
     fn polygons(&self) -> impl Iterator<Item = &Self::Polygon> {

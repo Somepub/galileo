@@ -4,7 +4,7 @@ use fontdb::{Database, Family, Query};
 use parking_lot::Mutex;
 
 use super::FontProvider;
-use crate::render::text::{FontStyle, FontWeight};
+use crate::render::text::{FontProperties, FontStyle, FontWeight};
 
 pub(crate) struct FontdbFontProvider {
     db: Mutex<Database>,
@@ -22,7 +22,7 @@ impl FontProvider for FontdbFontProvider {
     fn find_best_match(
         &self,
         font_families: &[String],
-        font_properties: &crate::render::text::FontProperties,
+        font_properties: &FontProperties,
     ) -> Option<(std::sync::Arc<Vec<u8>>, u32)> {
         let families: Vec<_> = font_families.iter().map(|f| Family::Name(f)).collect();
         let query = Query {

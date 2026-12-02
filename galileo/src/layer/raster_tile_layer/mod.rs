@@ -12,6 +12,9 @@ use web_time::Duration;
 
 use super::Layer;
 use super::tiles::{TileBundleSource, TilesContainer};
+use crate::async_runtime;
+use crate::decoded_image::DecodedImage;
+use crate::error::GalileoError;
 use crate::layer::attribution::Attribution;
 use crate::messenger::Messenger;
 use crate::render::{BundleToDraw, Canvas, RenderOptions};
@@ -329,7 +332,7 @@ impl RasterTileLayer {
             request_id: request.request_id,
             tiles: tiles.clone(),
         };
-        crate::async_runtime::spawn(async move {
+        async_runtime::spawn(async move {
             Self::load_tile(
                 index,
                 tile_loader,
@@ -538,7 +541,7 @@ fn push_unique(indices: &mut Vec<WrappingTileIndex>, index: WrappingTileIndex) {
 async fn load_tile_with_timeout(
     tile_loader: Arc<dyn RasterTileLoader>,
     index: TileIndex,
-) -> Result<crate::decoded_image::DecodedImage, crate::error::GalileoError> {
+) -> Result<DecodedImage, GalileoError> {
     wait_for_tile(
         tile_loader.load(index),
         std::time::Duration::from_secs(30),
@@ -549,20 +552,16 @@ async fn load_tile_with_timeout(
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn wait_for_tile(
-    future: impl std::future::Future<
-        Output = Result<crate::decoded_image::DecodedImage, crate::error::GalileoError>,
-    >,
+    future: impl std::future::Future<Output = Result<DecodedImage, GalileoError>>,
     timeout: std::time::Duration,
     index: TileIndex,
-) -> Result<crate::decoded_image::DecodedImage, crate::error::GalileoError> {
+) -> Result<DecodedImage, GalileoError> {
     let started = web_time::Instant::now();
     match tokio::time::timeout(timeout, future).await {
         Ok(result) => result,
         Err(_) => {
             log_slow_tile_stage("request_timeout", started.elapsed(), index);
-            Err(crate::error::GalileoError::Generic(
-                "tile request timed out".to_owned(),
-            ))
+            Err(GalileoError::Generic("tile request timed out".to_owned()))
         }
     }
 }
@@ -571,13 +570,13 @@ async fn wait_for_tile(
 async fn load_tile_with_timeout(
     tile_loader: Arc<dyn RasterTileLoader>,
     index: TileIndex,
-) -> Result<crate::decoded_image::DecodedImage, crate::error::GalileoError> {
+) -> Result<DecodedImage, GalileoError> {
     tile_loader.load(index).await
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn schedule_tile_retry(messenger: Arc<dyn Messenger>, retry_after: std::time::Duration) {
-    crate::async_runtime::spawn(async move {
+    async_runtime::spawn(async move {
         tokio::time::sleep(retry_after).await;
         messenger.request_redraw();
     });
@@ -608,9 +607,7 @@ mod tests {
     #[tokio::test]
     async fn stalled_tile_load_is_timed_out() {
         let result = wait_for_tile(
-            std::future::pending::<
-                Result<crate::decoded_image::DecodedImage, crate::error::GalileoError>,
-            >(),
+            std::future::pending::<Result<DecodedImage, GalileoError>>(),
             std::time::Duration::from_millis(5),
             TileIndex::new(1, 1, 1),
         )

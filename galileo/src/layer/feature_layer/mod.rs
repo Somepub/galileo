@@ -541,10 +541,13 @@ where
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+    use crate::Color;
     use crate::messenger::DummyMessenger;
+    use crate::render::point_paint::PointPaint;
     use crate::render::render_bundle::RenderBundle;
     use crate::render::{BundleSource, BundleToDraw, PackedBundle};
     use galileo_types::cartesian::Size;
+    use galileo_types::geometry::Geom;
 
     struct CountBundle(usize);
     struct DotSymbol;
@@ -552,16 +555,12 @@ mod batch_tests {
         fn render(
             &self,
             _: &GeoPoint2d,
-            geometry: &galileo_types::geometry::Geom<Point3>,
+            geometry: &Geom<Point3>,
             _: f64,
             bundle: &mut RenderBundle,
         ) {
-            if let galileo_types::geometry::Geom::Point(point) = geometry {
-                bundle.add_point(
-                    point,
-                    &crate::render::point_paint::PointPaint::dot(crate::Color::BLACK),
-                    1.0,
-                );
+            if let Geom::Point(point) = geometry {
+                bundle.add_point(point, &PointPaint::dot(Color::BLACK), 1.0);
             }
         }
     }

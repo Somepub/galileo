@@ -5,6 +5,7 @@ use crate::geometry::{
     CartesianGeometry2d, CartesianGeometry2dSpecialization, Geom, Geometry, GeometrySpecialization,
 };
 use crate::geometry_type::{CartesianSpace2d, GeometryType, MultiContourGeometryType};
+use crate::impls;
 
 /// Geometry consisting of several contours.
 pub trait MultiContour {
@@ -34,7 +35,7 @@ where
                     _ => None,
                 })
             })
-            .collect::<Option<Vec<crate::impls::Contour<Proj::OutPoint>>>>()?;
+            .collect::<Option<Vec<impls::Contour<Proj::OutPoint>>>>()?;
         Some(Geom::MultiContour(contours.into()))
     }
 }

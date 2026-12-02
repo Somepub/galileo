@@ -157,8 +157,7 @@ impl WebWorkerService {
     }
 
     fn send_request(&self, request: &WebWorkerRequest, worker: &Worker) {
-        let bytes = postcard::to_allocvec(request)
-            .expect("failed to serialize ww request");
+        let bytes = postcard::to_allocvec(request).expect("failed to serialize ww request");
         let buf = serde_bytes::ByteBuf::from(bytes);
         worker
             .post_message(
@@ -201,17 +200,16 @@ impl WebWorkerService {
                     }
                 };
 
-                let response: WebWorkerResponse =
-                    match postcard::from_bytes(&bytes) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            log::error!(
-                                "Failed to deserialize message ({:?}) from web worker: {err:?}",
-                                event.data()
-                            );
-                            return;
-                        }
-                    };
+                let response: WebWorkerResponse = match postcard::from_bytes(&bytes) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        log::error!(
+                            "Failed to deserialize message ({:?}) from web worker: {err:?}",
+                            event.data()
+                        );
+                        return;
+                    }
+                };
 
                 log::trace!(
                     "Received response for request {} from a web worker in {} ms",
@@ -294,8 +292,7 @@ mod worker {
     }
 
     fn send_response(response: WebWorkerResponse) {
-        let bytes = postcard::to_allocvec(&response)
-            .expect("failed to serialize ww response");
+        let bytes = postcard::to_allocvec(&response).expect("failed to serialize ww response");
         let buf = serde_bytes::ByteBuf::from(bytes);
         let js_value =
             serde_wasm_bindgen::to_value(&buf).expect("failed to convert response to JsValue");
@@ -345,8 +342,7 @@ mod worker {
         );
 
         let start = web_time::Instant::now();
-        let bytes = postcard::to_allocvec(&response)
-            .expect("failed to serialize ww response");
+        let bytes = postcard::to_allocvec(&response).expect("failed to serialize ww response");
         let buf = serde_bytes::ByteBuf::from(bytes);
         let result =
             serde_wasm_bindgen::to_value(&buf).expect("failed to convert response to JsValue");

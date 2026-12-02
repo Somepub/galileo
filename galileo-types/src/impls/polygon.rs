@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry_type::{GeometryType, PolygonGeometryType};
 use crate::impls::contour::ClosedContour;
+use crate::polygon;
 
 /// Simple implementation of the [`Polygon`](crate::Polygon) trait.
 #[derive(Debug, Clone, Default, PartialEq, PartialOrd, Eq, Ord, Hash, Deserialize, Serialize)]
@@ -36,7 +37,7 @@ impl<P> Polygon<P> {
     }
 }
 
-impl<P: Copy> crate::polygon::Polygon for Polygon<P> {
+impl<P: Copy> polygon::Polygon for Polygon<P> {
     type Contour = ClosedContour<P>;
 
     fn outer_contour(&self) -> &Self::Contour {

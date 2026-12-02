@@ -24,6 +24,7 @@ use crate::cartesian::{CartesianPoint2d, Rect};
 use crate::geo::Projection;
 use crate::geometry::{CartesianGeometry2dSpecialization, Geom, Geometry, GeometrySpecialization};
 use crate::geometry_type::{CartesianSpace2d, ContourGeometryType, GeometryType};
+use crate::impls;
 use crate::segment::Segment;
 
 /// Sequence of points. See module level documentation for details.
@@ -67,14 +68,11 @@ pub trait Contour {
     }
 
     /// Project all the points of the contour with the given `projection`.
-    fn project_points<Proj>(
-        &self,
-        projection: &Proj,
-    ) -> Option<crate::impls::Contour<Proj::OutPoint>>
+    fn project_points<Proj>(&self, projection: &Proj) -> Option<impls::Contour<Proj::OutPoint>>
     where
         Proj: Projection<InPoint = Self::Point> + ?Sized,
     {
-        Some(crate::impls::Contour::new(
+        Some(impls::Contour::new(
             self.iter_points()
                 .map(|p| projection.project(&p))
                 .collect::<Option<Vec<Proj::OutPoint>>>()?,
@@ -207,10 +205,7 @@ where
             .iter_points()
             .map(|p| projection.project(&p))
             .collect::<Option<Vec<Proj::OutPoint>>>()?;
-        Some(Geom::Contour(crate::impls::Contour::new(
-            points,
-            self.is_closed(),
-        )))
+        Some(Geom::Contour(impls::Contour::new(points, self.is_closed())))
     }
 }
 

@@ -11,8 +11,8 @@
 //! To write a user interaction logic, the app must provide an implementation of [`UserEventHandler`] trait and add it
 //! to the `EventProcessor` handler list.
 
-use galileo_types::cartesian::{Point2, Vector2};
 use crate::maybe_sync::{MaybeSend, MaybeSync};
+use galileo_types::cartesian::{Point2, Vector2};
 
 use crate::map::Map;
 

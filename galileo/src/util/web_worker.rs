@@ -112,8 +112,7 @@ mod tests {
             tile_schema: TileSchemaBuilder::web_mercator(0..5).build().unwrap(),
         };
 
-        let serialized =
-            postcard::to_allocvec(&payload).unwrap();
+        let serialized = postcard::to_allocvec(&payload).unwrap();
         let deserialized: WebWorkerRequestPayload = postcard::from_bytes(&serialized).unwrap();
 
         assert_eq!(payload, deserialized);

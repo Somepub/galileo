@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::geometry_type::{GeometryType, MultiPointGeometryType};
+use crate::multi_point;
 
 /// A set of points.
 #[derive(Debug, Clone, Default, PartialEq, PartialOrd, Eq, Ord, Hash, Deserialize, Serialize)]
 pub struct MultiPoint<P>(Vec<P>);
 
-impl<P: Copy> crate::multi_point::MultiPoint for MultiPoint<P> {
+impl<P: Copy> multi_point::MultiPoint for MultiPoint<P> {
     type Point = P;
 
     fn iter_points(&self) -> impl Iterator<Item = Self::Point> {
