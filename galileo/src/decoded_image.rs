@@ -60,7 +60,7 @@ impl DecodedImage {
         }))
     }
 
-    #[cfg(feature = "image")]
+    #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
     pub(crate) fn decode_with_max_dimension(
         bytes: &[u8],
         max_dimension: u32,
