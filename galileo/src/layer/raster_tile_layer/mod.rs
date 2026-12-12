@@ -31,7 +31,7 @@ fn log_slow_tile_stage(stage: &str, duration: Duration, index: TileIndex) {
         index.y
     );
 
-    let threshold = if stage == "gpu_pack" { 30 } else { 250 };
+    let threshold = if stage == "gpu_pack" { 60 } else { 250 };
     if duration.as_millis() < threshold {
         return;
     }
