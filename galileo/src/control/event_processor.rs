@@ -126,8 +126,22 @@ impl EventProcessor {
         self.buttons_state.left = MouseButtonState::Released;
         self.buttons_state.middle = MouseButtonState::Released;
         self.buttons_state.right = MouseButtonState::Released;
-        self.drag_target = None;
+        if let Some(owner) = self.drag_target.take() {
+            self.handlers[owner].cancel_drag();
+        }
         self.pointer_pressed_position = self.pointer_position;
+    }
+
+    /// Abort the gesture without synthesizing a click or committing a drag.
+    pub fn cancel_input(&mut self) {
+        self.cancel_pointer_input();
+        self.touches.clear();
+        self.touch_gesture_was_multitouch = false;
+        self.pinch_anchor_touch = None;
+        self.pinch_needs_baseline = false;
+        self.single_touch_needs_baseline = false;
+        self.last_pressed_time = SystemTime::UNIX_EPOCH;
+        self.last_click_time = SystemTime::UNIX_EPOCH;
     }
 
     /// Handles the event.
@@ -276,7 +290,6 @@ impl EventProcessor {
                         self.pinch_anchor_touch = None;
                         self.pinch_needs_baseline = true;
                     }
-                    self.drag_target = None;
                 }
 
                 None
@@ -307,7 +320,7 @@ impl EventProcessor {
                 }
 
                 if self.drag_target.is_some() && self.touches.is_empty() {
-                    self.drag_target = None;
+                    // handle() needs the owner to route DragEnded and clears it after delivery.
                     events.push(UserEvent::DragEnded(
                         MouseButton::Other,
                         self.get_mouse_event_pos(touch.position),
@@ -327,6 +340,10 @@ impl EventProcessor {
                         ));
                     }
                     self.last_click_time = now;
+                }
+                if self.touches.len() == 1 && self.touch_gesture_was_multitouch {
+                    // A pinch moved the remaining finger away from its original press.
+                    self.single_touch_needs_baseline = true;
                 }
                 if self.touches.is_empty() {
                     self.touch_gesture_was_multitouch = false;
@@ -802,6 +819,30 @@ mod tests {
             })
             .expect("the initial WebView movement must remain a tap");
         assert_eq!(click.screen_pointer_position, press);
+    }
+
+    #[test]
+    fn cancelled_pan_does_not_resume_on_hover_or_swallow_the_next_drag() {
+        let mut processor = EventProcessor::default();
+        processor.add_handler(crate::control::MapController::default());
+        let mut map = crate::MapBuilder::default().with_latlon(59.4, 24.7).build();
+        map.set_size(galileo_types::cartesian::Size::new(400.0, 800.0));
+        let moved = |x| RawUserEvent::PointerMoved(Point2::new(x, 100.0));
+        processor.handle(moved(10.0), &mut map);
+        processor.handle(RawUserEvent::ButtonPressed(MouseButton::Left), &mut map);
+        processor.handle(moved(40.0), &mut map);
+        assert!(processor.is_dragging());
+        let center = map.view().projected_position();
+        processor.cancel_input();
+        assert!(!processor.is_pointer_down());
+        assert!(!processor.is_dragging());
+        processor.handle(moved(80.0), &mut map);
+        assert_eq!(map.view().projected_position(), center);
+        processor.handle(RawUserEvent::ButtonPressed(MouseButton::Left), &mut map);
+        processor.handle(moved(120.0), &mut map);
+        processor.handle(RawUserEvent::ButtonReleased(MouseButton::Left), &mut map);
+        assert_ne!(map.view().projected_position(), center);
+        assert!(!processor.is_dragging());
     }
 
     #[test]

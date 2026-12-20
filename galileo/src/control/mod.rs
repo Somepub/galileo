@@ -24,6 +24,9 @@ pub use map::{MapController, MapControllerConfiguration};
 
 /// User input handler.
 pub trait UserEventHandler: MaybeSend + MaybeSync {
+    /// Discard an unfinished drag when another gesture takes over or the input stream is lost.
+    fn cancel_drag(&self) {}
+
     /// Handle the event.
     fn handle(&self, event: &UserEvent, map: &mut Map) -> EventPropagation;
 }

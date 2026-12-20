@@ -469,33 +469,15 @@ impl EguiMapState {
         {
             let wants_kb = ui.ctx().egui_wants_keyboard_input();
 
-            if wants_kb {
-                let clicked_map = ui.input(|input_state| {
-                    input_state.events.iter().any(|e| {
-                        matches!(
-                            e,
-                            egui::Event::PointerButton {
-                                button: egui::PointerButton::Primary,
-                                pressed: true,
-                                ..
-                            }
-                        )
-                    })
-                });
-
-                if clicked_map {
-                    if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
-                        ui.ctx().memory_mut(|m| m.surrender_focus(focused));
-                    }
-                }
-            }
-
             let events = ui.input(|input_state| {
                 input_state
                     .events
                     .iter()
                     .filter(|e| {
-                        if matches!(e, egui::Event::PointerMoved(_)) {
+                        if matches!(
+                            e,
+                            egui::Event::PointerMoved(_) | egui::Event::WindowFocused(false)
+                        ) {
                             return true;
                         }
 
@@ -525,6 +507,9 @@ impl EguiMapState {
                     .collect::<Vec<_>>()
             });
 
+            if wants_kb {
+                surrender_focus_on_map_press(ui.ctx(), &events);
+            }
             append_pending_events(&mut self.pending_events, events);
 
             if !self.pending_events.is_empty() && self.map_ready && !aspect_mismatch {
@@ -849,17 +834,12 @@ impl EguiMapState {
             })
             .count();
 
-        if starting_touches > 0 {
-            self.event_processor.cancel_pointer_input();
-        }
-
         let transitioning_to_multitouch =
             self.event_processor.active_touch_count() + starting_touches >= 2
                 && !self.touch_gesture_multitouch;
 
         if transitioning_to_multitouch {
             self.touch_gesture_multitouch = true;
-            self.event_processor.cancel_pointer_input();
 
             let tracked: Vec<TouchEvent> = self
                 .touch_positions
@@ -912,6 +892,21 @@ impl EguiMapState {
                     touch_id: id.0,
                     position: viewport.map_position(*pos),
                 });
+                continue;
+            }
+
+            if matches!(
+                event,
+                Event::WindowFocused(false)
+                    | Event::Touch {
+                        phase: egui::TouchPhase::Cancel,
+                        ..
+                    }
+            ) {
+                pending_touch_moves.clear();
+                self.event_processor.cancel_input();
+                self.touch_positions.clear();
+                self.touch_gesture_multitouch = false;
                 continue;
             }
 
@@ -1054,12 +1049,31 @@ impl EguiMapState {
                     egui::TouchPhase::Start => Some(RawUserEvent::TouchStart(event)),
                     egui::TouchPhase::Move => Some(RawUserEvent::TouchMove(event)),
                     egui::TouchPhase::End => Some(RawUserEvent::TouchEnd(event)),
-                    egui::TouchPhase::Cancel => Some(RawUserEvent::TouchEnd(event)),
+                    egui::TouchPhase::Cancel => None,
                 }
             }
 
             _ => None,
         }
+    }
+}
+
+fn surrender_focus_on_map_press(ctx: &egui::Context, events: &[Event]) {
+    if events.iter().any(|e| {
+        matches!(
+            e,
+            Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            }
+        )
+    }) {
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
     }
 }
 
@@ -1163,6 +1177,61 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn cancelled_touch_is_never_translated_to_a_release() {
+        use super::{EguiMapState, MapInputViewport, RawUserEvent, Size};
+        use egui::{Event, Pos2, Rect, TouchDeviceId, TouchId, TouchPhase, Vec2};
+
+        let viewport = MapInputViewport::new(
+            Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0)),
+            Size::new(200.0, 200.0),
+        );
+        let convert = |phase| {
+            EguiMapState::convert_event(
+                &Event::Touch {
+                    device_id: TouchDeviceId(0),
+                    id: TouchId(1),
+                    phase,
+                    pos: Pos2::new(50.0, 40.0),
+                    force: None,
+                },
+                viewport,
+            )
+        };
+        assert!(convert(TouchPhase::Cancel).is_none());
+        assert!(matches!(
+            convert(TouchPhase::End),
+            Some(RawUserEvent::TouchEnd(_))
+        ));
+    }
+
+    #[test]
+    fn only_a_primary_map_press_releases_keyboard_focus() {
+        use egui::{Event, PointerButton, Pos2};
+        let ctx = egui::Context::default();
+        let field = egui::Id::new("search");
+        ctx.memory_mut(|m| m.request_focus(field));
+        let button = |button, pressed| Event::PointerButton {
+            pos: Pos2::ZERO,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        };
+        super::surrender_focus_on_map_press(
+            &ctx,
+            &[
+                Event::PointerMoved(Pos2::ZERO),
+                button(PointerButton::Secondary, true),
+                button(PointerButton::Primary, false),
+            ],
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(field));
+        super::surrender_focus_on_map_press(&ctx, &[button(PointerButton::Primary, true)]);
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+        ctx.memory_mut(|m| m.request_focus(field));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(field));
+    }
 
     #[test]
     fn redraw_request_reaches_the_egui_context() {
