@@ -34,7 +34,7 @@ pub struct MapBuilder {
     z_level: Option<u32>,
     crs: Option<Crs>,
     layers: Vec<Box<dyn Layer>>,
-    messenger: Option<Box<dyn Messenger>>,
+    messenger: Option<Box<dyn Messenger + Send + Sync + 'static>>,
 }
 
 impl MapBuilder {
@@ -198,7 +198,7 @@ impl MapBuilder {
     }
 
     /// Sets a [messenger](Messenger) implementation to the map.
-    pub fn with_messenger(mut self, messenger: impl Messenger + 'static) -> Self {
+    pub fn with_messenger(mut self, messenger: impl Messenger + Send + Sync + 'static) -> Self {
         self.messenger = Some(Box::new(messenger));
         self
     }

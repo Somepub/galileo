@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use fontdb::{Database, Family, Query, Source};
+use fontdb::{Database, Family, Query};
 use parking_lot::Mutex;
 
 use super::FontProvider;
-use crate::render::text::{FontStyle, FontWeight};
+use crate::render::text::{FontProperties, FontStyle, FontWeight};
 
 pub(crate) struct FontdbFontProvider {
     db: Mutex<Database>,
@@ -22,7 +22,7 @@ impl FontProvider for FontdbFontProvider {
     fn find_best_match(
         &self,
         font_families: &[String],
-        font_properties: &crate::render::text::FontProperties,
+        font_properties: &FontProperties,
     ) -> Option<(std::sync::Arc<Vec<u8>>, u32)> {
         let families: Vec<_> = font_families.iter().map(|f| Family::Name(f)).collect();
         let query = Query {
@@ -34,16 +34,7 @@ impl FontProvider for FontdbFontProvider {
 
         let db = self.db.lock();
         let id = db.query(&query)?;
-        let (source, index) = db.face_source(id)?;
-
-        match source {
-            Source::Binary(data) => Some((Arc::new((*data).as_ref().to_vec()), index)),
-            // `fontdb::Source` gains file-backed variants when its `fs` feature is
-            // enabled, which any other crate in the dependency graph can do. This
-            // provider is wasm-only and has no filesystem, so it cannot use them.
-            #[allow(unreachable_patterns)]
-            _ => None,
-        }
+        db.with_face_data(id, |data, index| (Arc::new(data.to_vec()), index))
     }
 
     fn load_fonts_folder(&self, _path: std::path::PathBuf) {

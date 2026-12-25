@@ -1,6 +1,7 @@
 //! [`RenderBundle`] is used to store primitives and prepare them for rendering with the rendering backend.
 
 use std::sync::Arc;
+use web_time::Duration;
 
 use galileo_types::Polygon;
 use galileo_types::cartesian::{CartesianPoint3d, Point2, Vector2};
@@ -97,13 +98,74 @@ impl RenderBundle {
         style: &TextStyle,
         offset: Vector2<f32>,
         attach_to_map: bool,
+        hide_on_overlay: bool,
+        animation_on: Option<Duration>,
     ) where
         N: AsPrimitive<f32>,
         P: CartesianPoint3d<Num = N>,
     {
         if attach_to_map {
             self.world_set.add_label(position, text, style, offset);
-        } else if let Some(set) = ScreenRenderSet::new_from_label(position, text, style, offset) {
+        } else if let Some(set) = ScreenRenderSet::new_from_label(
+            position,
+            text,
+            style,
+            offset,
+            hide_on_overlay,
+            animation_on,
+        ) {
+            self.screen_sets.push(set);
+        }
+    }
+
+    /// Adds a shape to the screen set bundle.
+    pub fn add_screen_shape<N, P>(
+        &mut self,
+        position: &P,
+        shape: &[(f32, f32)],
+        scale_px: f32,
+        fill_rgba: [u8; 4],
+        outline: Option<(f32, [u8; 4])>,
+        offset: Vector2<f32>,
+        hide_on_overlay: bool,
+    ) where
+        N: AsPrimitive<f32>,
+        P: CartesianPoint3d<Num = N>,
+    {
+        if let Some(set) = ScreenRenderSet::new_from_shape(
+            position,
+            shape,
+            scale_px,
+            fill_rgba,
+            outline,
+            offset,
+            hide_on_overlay,
+        ) {
+            self.screen_sets.push(set);
+        }
+    }
+
+    /// Adds a circle to the screen set bundle.
+    pub fn add_screen_circle<N, P>(
+        &mut self,
+        position: &P,
+        radius_px: f32,
+        fill_rgba: [u8; 4],
+        outline: Option<(f32, [u8; 4])>,
+        offset: Vector2<f32>,
+        hide_on_overlay: bool,
+    ) where
+        N: AsPrimitive<f32>,
+        P: CartesianPoint3d<Num = N>,
+    {
+        if let Some(set) = ScreenRenderSet::new_from_circle(
+            position,
+            radius_px,
+            fill_rgba,
+            outline,
+            offset,
+            hide_on_overlay,
+        ) {
             self.screen_sets.push(set);
         }
     }
@@ -117,5 +179,16 @@ impl RenderBundle {
         if let Some(set) = ScreenRenderSet::new_from_marker(position, style) {
             self.screen_sets.push(set);
         }
+    }
+
+    /// Number of world-space poly vertices currently in the bundle.
+    pub fn world_vertex_count(&self) -> usize {
+        self.world_set.poly_vertex_count()
+    }
+
+    /// Shift world-space poly vertex positions starting from `start_index` by `offset`.
+    /// Used to center geometry around a local origin for f32 precision, then shift back.
+    pub fn offset_world_vertices(&mut self, start_index: usize, offset: [f32; 2]) {
+        self.world_set.offset_poly_vertices(start_index, offset);
     }
 }

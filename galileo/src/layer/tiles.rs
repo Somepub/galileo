@@ -1,17 +1,34 @@
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use web_time::Duration;
 
 use ahash::HashSet;
+use galileo_types::cartesian::Vector2;
 use ordered_hash_map::OrderedHashMap;
 use parking_lot::Mutex;
 
 use crate::TileSchema;
-use crate::render::PackedBundle;
+use crate::render::{BundleSource, PackedBundle};
 use crate::tile_schema::WrappingTileIndex;
 
-const DEFAULT_FADE_IN_DURATION: Duration = Duration::from_millis(300);
+#[cfg(target_arch = "wasm32")]
+const DEFAULT_FADE_IN_DURATION: Duration = Duration::from_millis(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_FADE_IN_DURATION: Duration = Duration::from_millis(0);
+
+#[cfg(target_os = "android")]
+const DISPLAYED_FALLBACK_BYTES: u64 = 32 * 1024 * 1024;
+
+#[cfg(not(target_os = "android"))]
+const DISPLAYED_FALLBACK_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(target_os = "android")]
+const DISPLAYED_FALLBACK_TILES: usize = 256;
+
+#[cfg(not(target_os = "android"))]
+const DISPLAYED_FALLBACK_TILES: usize = 1024;
 
 #[derive(Clone)]
 pub(crate) struct DisplayedTile<StyleId: Copy> {
@@ -47,6 +64,30 @@ where
     pub fade_in_duration: AtomicU64,
 }
 
+pub(crate) struct TileBundleSource<'a, StyleId: Copy> {
+    tiles: &'a OrderedHashMap<(WrappingTileIndex, StyleId), DisplayedTile<StyleId>>,
+}
+
+impl<'a, StyleId: Copy> TileBundleSource<'a, StyleId> {
+    pub(crate) fn new(
+        tiles: &'a OrderedHashMap<(WrappingTileIndex, StyleId), DisplayedTile<StyleId>>,
+    ) -> Self {
+        Self { tiles }
+    }
+}
+
+impl<StyleId: Copy> BundleSource for TileBundleSource<'_, StyleId> {
+    fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    fn visit<'a>(&'a self, visitor: &mut dyn FnMut(&'a dyn PackedBundle, f32, Vector2<f32>)) {
+        for tile in self.tiles.values() {
+            visitor(&*tile.bundle, tile.opacity, Vector2::default());
+        }
+    }
+}
+
 impl<StyleId, Provider> TilesContainer<StyleId, Provider>
 where
     StyleId: Copy + Hash + Eq,
@@ -63,10 +104,36 @@ where
 
     pub(crate) fn update_displayed_tiles(
         &self,
-        needed_indices: impl IntoIterator<Item = WrappingTileIndex>,
+        needed_indices: &[WrappingTileIndex],
         style_id: StyleId,
     ) -> bool {
         let mut displayed_tiles = self.tiles.lock();
+
+        if displayed_tiles.len() == needed_indices.len()
+            && needed_indices
+                .iter()
+                .all(|index| displayed_tiles.contains_key(&(*index, style_id)))
+        {
+            let now = web_time::Instant::now();
+            let fade_in_secs = self.fade_in_duration().as_secs_f64();
+            let mut requires_redraw = false;
+
+            for displayed in displayed_tiles.values_mut() {
+                if displayed.is_opaque() {
+                    continue;
+                }
+
+                displayed.opacity = if fade_in_secs > 0.001 {
+                    (now.duration_since(displayed.displayed_at).as_secs_f64() / fade_in_secs)
+                        .min(1.0) as f32
+                } else {
+                    1.0
+                };
+                requires_redraw = true;
+            }
+
+            return requires_redraw;
+        }
 
         let mut needed_tiles = vec![];
         let mut tile_indices = HashSet::default();
@@ -76,7 +143,7 @@ where
         let fade_in_time = self.fade_in_duration();
         let mut requires_redraw = false;
 
-        for index in needed_indices {
+        for &index in needed_indices {
             if let Some(mut displayed) = displayed_tiles.remove(&(index, style_id)) {
                 if !displayed.is_opaque() {
                     if let Some(bbox) = self.tile_schema.tile_bbox(index) {
@@ -125,6 +192,7 @@ where
 
         let mut new_displayed = OrderedHashMap::new();
         let mut selected = Vec::with_capacity(displayed_tiles.len());
+        let mut selected_keys = HashSet::default();
 
         for subst_bbox in &to_substitute {
             for key in displayed_tiles.keys() {
@@ -132,20 +200,29 @@ where
                     continue;
                 };
 
-                if displayed_bbox.intersects(*subst_bbox) {
+                if displayed_bbox.intersects(*subst_bbox) && selected_keys.insert(*key) {
                     selected.push(*key);
                 }
             }
+        }
 
-            for key in &selected {
-                let Some(tile) = displayed_tiles.remove(key) else {
-                    continue;
-                };
+        selected.sort_by_key(|key| key.0.z);
 
+        let mut fallback_bytes = 0u64;
+        let mut fallback_tiles = 0usize;
+        for key in &selected {
+            let Some(tile) = displayed_tiles.remove(key) else {
+                continue;
+            };
+
+            let tile_bytes = tile.bundle.memory_size_bytes();
+            if fallback_tiles < DISPLAYED_FALLBACK_TILES
+                && tile_bytes <= DISPLAYED_FALLBACK_BYTES.saturating_sub(fallback_bytes)
+            {
+                fallback_bytes = fallback_bytes.saturating_add(tile_bytes);
+                fallback_tiles += 1;
                 new_displayed.insert(*key, tile);
             }
-
-            selected.clear();
         }
 
         for tile in needed_tiles {
@@ -163,6 +240,14 @@ where
     pub fn set_fade_in_duration(&self, duration: Duration) {
         self.fade_in_duration
             .store(duration.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reset_renderer_cache(&self) {
+        self.tiles.lock().clear();
+    }
+
+    pub(crate) fn trim_memory(&self) {
+        self.tiles.lock().clear();
     }
 
     fn requires_animation(&self) -> bool {

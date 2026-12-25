@@ -12,7 +12,7 @@ readme = "../README.md"
 exclude = ["examples"]
 
 [features]
-default = ["wgpu", "winit", "_tests", "rustybuzz", "image", "reqwest-default-tls"]
+default = ["wgpu", "winit", "_tests", "rustybuzz", "image"]
 wgpu = ["dep:wgpu", "raw-window-handle"]
 geojson = ["dep:geojson", "galileo-types/geojson"]
 rustybuzz = ["dep:rustybuzz"]
@@ -33,6 +33,7 @@ cfg-if = { workspace = true }
 chumsky = { workspace = true }
 either = { workspace = true }
 futures-intrusive = { workspace = true }
+futures = { workspace = true }
 galileo-mvt = { workspace = true }
 galileo-types = { workspace = true }
 geojson = { workspace = true, optional = true }
@@ -57,11 +58,13 @@ strfmt = { workspace = true }
 thiserror = { workspace = true }
 web-time = { workspace = true, features = ["serde"] }
 winit = { workspace = true, default-features = true, features = ["rwh_06"], optional = true }
+short-uuid = "0.2.1"
+uuid = { version = "1.29.2", features = ["v5", "js"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
 approx = { workspace = true }
-bincode = { workspace = true, features = ["serde"] }
+postcard = { workspace = true }
 csv = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
@@ -80,8 +83,9 @@ doctest = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 font-kit = { workspace = true }
-maybe-sync = { workspace = true, features = ["sync"] }
-reqwest = { workspace = true, default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+webpki-roots = "1"
+reqwest = { workspace = true, default-features = false, features = ["rustls", "stream"] }
 tokio = { workspace = true, default-features = true, features = ["macros", "rt", "rt-multi-thread"] }
 wgpu = { workspace = true, default-features = true, optional = true }
 
@@ -90,7 +94,6 @@ bytemuck = { workspace = true, features = ["derive", "extern_crate_alloc"] }
 console_error_panic_hook = { workspace = true }
 console_log = { workspace = true }
 fontdb = { workspace = true }
-futures = { workspace = true }
 wgpu = { workspace = true, default-features = false, features = ["webgl", "wgsl"] }
 wasm-bindgen-futures = { workspace = true }
 wasm-bindgen = { workspace = true }
@@ -98,11 +101,10 @@ wasm-bindgen-derive = { workspace = true }
 js-sys = { workspace = true }
 serde = { workspace = true, features = ["std", "derive"] }
 serde_bytes = { workspace = true }
-bincode = { workspace = true, features = ["serde"] }
+postcard = { workspace = true }
 serde-wasm-bindgen = { workspace = true }
-maybe-sync = { workspace = true, features = [] }
 getrandom = { workspace = true, features = ["wasm_js"] }
-tokio = { workspace = true, default-features = false, features = ["sync"] }
+tokio = { workspace = true, default-features = false, features = ["macros", "sync"] }
 web-sys = { workspace = true, features = [
     "Document",
     "Window",
@@ -123,13 +125,8 @@ web-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-reqwest = { workspace = true, features = ["native-tls-vendored"] }
+reqwest = { workspace = true }
 winit = { workspace = true, features = ["android-native-activity"] }
-
-[[example]]
-name = "render_to_file"
-required-features = ["geojson"]
 
 [lints]
 workspace = true
-

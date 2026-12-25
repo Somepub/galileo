@@ -2,9 +2,9 @@
 //! [`InitBuilder`].
 
 use eframe::AppCreator;
-use galileo::Map;
 use galileo::control::UserEventHandler;
 use galileo::render::HorizonOptions;
+use galileo::{Map, SharedMap};
 
 use crate::{EguiMapOptions, EguiMapState};
 
@@ -53,7 +53,7 @@ type AppBuilder =
 /// }
 /// ```
 pub struct InitBuilder {
-    map: Map,
+    map: SharedMap,
     handlers: Vec<Box<dyn UserEventHandler>>,
     #[cfg(not(target_arch = "wasm32"))]
     native_options: Option<eframe::NativeOptions>,
@@ -71,6 +71,11 @@ pub struct InitBuilder {
 impl InitBuilder {
     /// Creates a new instance of the builder with the given Galileo map.
     pub fn new(map: Map) -> Self {
+        Self::new_shared_map(map.into_shared())
+    }
+
+    /// Creates a new instance of the builder with an already shared Galileo map.
+    pub fn new_shared_map(map: SharedMap) -> Self {
         Self {
             map,
             handlers: Vec::new(),
@@ -256,7 +261,7 @@ impl InitBuilder {
 }
 
 fn app_creator<'app>(
-    map: Map,
+    map: SharedMap,
     handlers: Vec<Box<dyn UserEventHandler>>,
     app_builder: Option<AppBuilder>,
     options: EguiMapOptions,
@@ -267,7 +272,9 @@ fn app_creator<'app>(
             .wgpu_render_state
             .clone()
             .expect("failed to get wgpu context");
-        let egui_map_state = EguiMapState::new(map, ctx, render_state, handlers, options);
+
+        let egui_map_state = EguiMapState::new_shared(map, ctx, render_state, handlers, options);
+
         let app = app_builder.unwrap_or_else(|| {
             Box::new(
                 |egui_map_state: EguiMapState, _: &eframe::CreationContext<'_>| {
@@ -277,6 +284,7 @@ fn app_creator<'app>(
                 },
             )
         })(egui_map_state, cc);
+
         Ok(app)
     })
 }

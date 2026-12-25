@@ -5,13 +5,14 @@ use wgpu::{BindGroup, BindGroupLayout, Device, RenderPass, RenderPipeline, Textu
 
 use super::image::WgpuImage;
 use crate::render::render_bundle::screen_set::ScreenSetImageVertex;
-use crate::render::wgpu::DisplayInstance;
 use crate::render::wgpu::pipelines::{default_pipeline_descriptor, default_targets};
+use crate::render::wgpu::{DisplayInstance, WgpuTexture};
 
 const INDICES: &[u16] = &[1, 0, 2, 1, 2, 3];
 
 pub struct ScreenSetImagePipeline {
     wgpu_pipeline: RenderPipeline,
+    wgpu_pipeline_antialias: RenderPipeline,
     index_buffer: wgpu::Buffer,
 }
 
@@ -56,10 +57,12 @@ impl ScreenSetImagePipeline {
             bind_group_layouts: &[Some(map_view_layout), Some(texture_bind_group_layout)],
             immediate_size: 0,
         });
-        let mut desc = default_pipeline_descriptor(&layout, &shader, &targets, &buffers, false);
-
-        desc.multisample.count = 4;
-        let wgpu_pipeline = device.create_render_pipeline(&desc);
+        let wgpu_pipeline = device.create_render_pipeline(&default_pipeline_descriptor(
+            &layout, &shader, &targets, &buffers, false,
+        ));
+        let wgpu_pipeline_antialias = device.create_render_pipeline(&default_pipeline_descriptor(
+            &layout, &shader, &targets, &buffers, true,
+        ));
 
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Image index buffer"),
@@ -69,6 +72,7 @@ impl ScreenSetImagePipeline {
 
         Self {
             wgpu_pipeline,
+            wgpu_pipeline_antialias,
             index_buffer,
         }
     }
@@ -76,17 +80,17 @@ impl ScreenSetImagePipeline {
     pub fn create_image(
         &self,
         device: &Device,
-        texture: Arc<BindGroup>,
+        texture: Arc<WgpuTexture>,
         vertices: &[ScreenSetImageVertex; 4],
     ) -> WgpuImage {
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Image vertex buffer"),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::VERTEX,
             contents: bytemuck::cast_slice(vertices),
         });
 
         WgpuImage {
-            texture_bind_group: texture,
+            texture,
             vertex_buffer,
         }
     }
@@ -95,12 +99,17 @@ impl ScreenSetImagePipeline {
         &'a self,
         image: &'a WgpuImage,
         render_pass: &mut RenderPass<'a>,
+        antialiasing: bool,
         bundle_index: u32,
     ) {
-        let bind_group: &BindGroup = &image.texture_bind_group;
+        let bind_group: &BindGroup = &image.texture.bind_group;
         render_pass.set_bind_group(1, bind_group, &[]);
 
-        render_pass.set_pipeline(&self.wgpu_pipeline);
+        render_pass.set_pipeline(if antialiasing {
+            &self.wgpu_pipeline_antialias
+        } else {
+            &self.wgpu_pipeline
+        });
         render_pass.set_vertex_buffer(0, image.vertex_buffer.slice(..));
         render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
         render_pass.draw_indexed(0..INDICES.len() as u32, 0, bundle_index..(bundle_index + 1));

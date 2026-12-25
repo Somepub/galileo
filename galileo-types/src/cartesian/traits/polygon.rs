@@ -62,11 +62,12 @@ where
 #[cfg(test)]
 mod tests {
     use crate::cartesian::traits::polygon::*;
+    use crate::impls;
 
     #[test]
     fn contains_point() {
-        let polygon = crate::impls::Polygon {
-            outer_contour: crate::impls::ClosedContour {
+        let polygon = impls::Polygon {
+            outer_contour: impls::ClosedContour {
                 points: vec![
                     Point2::new(0.0, 0.0),
                     Point2::new(1.0, 1.0),

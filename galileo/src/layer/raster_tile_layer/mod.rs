@@ -2,24 +2,71 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
-use galileo_types::cartesian::Vector2;
-use provider::RasterTileProvider;
+use futures::future::join_all;
+use galileo_types::cartesian::{CartesianPoint2d, CartesianPoint3d, Point2, Vector2};
+use provider::MAX_CONCURRENT_TILE_LOADS;
+use provider::{RasterTileProvider, TileLoadRequest};
 use web_time::Duration;
 
 use super::Layer;
-use super::tiles::TilesContainer;
+use super::tiles::{TileBundleSource, TilesContainer};
+use crate::async_runtime;
+use crate::decoded_image::DecodedImage;
+use crate::error::GalileoError;
 use crate::layer::attribution::Attribution;
 use crate::messenger::Messenger;
 use crate::render::{BundleToDraw, Canvas, RenderOptions};
-use crate::tile_schema::{TileSchema, WrappingTileIndex};
+use crate::tile_schema::{TileIndex, TileSchema, WrappingTileIndex};
 use crate::view::MapView;
 
+fn log_slow_tile_stage(stage: &str, duration: Duration, index: TileIndex) {
+    log::trace!(
+        "Tile pipeline stage={} duration_ms={} z={} x={} y={}",
+        stage,
+        duration.as_millis(),
+        index.z,
+        index.x,
+        index.y
+    );
+
+    let threshold = if stage == "gpu_pack" { 60 } else { 250 };
+    if duration.as_millis() < threshold {
+        return;
+    }
+
+    static LAST_LOG: OnceLock<parking_lot::Mutex<Option<web_time::Instant>>> = OnceLock::new();
+    let now = web_time::Instant::now();
+    let mut last_log = LAST_LOG
+        .get_or_init(|| parking_lot::Mutex::new(None))
+        .lock();
+    if last_log.is_some_and(|last| now.duration_since(last) < Duration::from_secs(5)) {
+        return;
+    }
+
+    *last_log = Some(now);
+    log::warn!(
+        "Tile pipeline slow stage={} duration_ms={} z={} x={} y={}",
+        stage,
+        duration.as_millis(),
+        index.z,
+        index.x,
+        index.y
+    );
+}
+
 mod provider;
-pub use provider::{RasterTileLoader, RestTileLoader};
+pub use provider::{RasterTileLoader, RasterTileStats, RestTileLoader};
 
 mod builder;
 pub use builder::RasterTileLayerBuilder;
+
+#[cfg(target_arch = "wasm32")]
+const FALLBACK_LEVELS: u32 = 1;
+
+#[cfg(not(target_arch = "wasm32"))]
+const FALLBACK_LEVELS: u32 = 3;
 
 /// Raster tile layers load prerendered tile sets using [tile loader](RasterTileLoader) and render them to the map.
 pub struct RasterTileLayer {
@@ -49,7 +96,7 @@ impl RasterTileLayer {
             tile_loader: Arc::new(tile_loader),
             tile_container: Arc::new(TilesContainer::new(
                 tile_schema.clone(),
-                RasterTileProvider::new(tile_schema.clone()),
+                RasterTileProvider::new(tile_schema.clone(), None),
             )),
             tile_schema,
             messenger,
@@ -62,12 +109,13 @@ impl RasterTileLayer {
         tile_schema: TileSchema,
         messenger: Option<Box<dyn Messenger>>,
         attribution: Option<Attribution>,
+        image_cache_bytes: Option<u64>,
     ) -> Self {
         Self {
             tile_loader: tile_loader.into(),
             tile_container: Arc::new(TilesContainer::new(
                 tile_schema.clone(),
-                RasterTileProvider::new(tile_schema.clone()),
+                RasterTileProvider::new(tile_schema.clone(), image_cache_bytes),
             )),
             tile_schema,
             messenger: messenger.map(|m| m.into()),
@@ -80,21 +128,106 @@ impl RasterTileLayer {
         self.tile_container.set_fade_in_duration(duration);
     }
 
-    fn update_displayed_tiles(&self, view: &MapView, canvas: &dyn Canvas) {
+    fn visible_tile_indices(&self, view: &MapView) -> Vec<WrappingTileIndex> {
         let Some(tile_iter) = self.tile_schema.iter_tiles(view) else {
-            return;
+            return Vec::new();
         };
 
-        let needed_indices: Vec<_> = tile_iter.collect();
+        tile_iter.collect()
+    }
 
-        self.tile_container
-            .tile_provider
-            .pack_tiles(&needed_indices, canvas);
-        let requires_redraw = self
-            .tile_container
-            .update_displayed_tiles(needed_indices, ());
+    fn prioritize_center_tiles(&self, indices: &mut [WrappingTileIndex], view: &MapView) {
+        let Some(position) = view.projected_position() else {
+            return;
+        };
+        let center = Point2::new(position.x(), position.y());
+        let mut prioritized = indices
+            .iter()
+            .copied()
+            .map(|index| {
+                let distance = self
+                    .tile_schema
+                    .tile_bbox(index)
+                    .map(|bbox| bbox.center().distance_sq(&center))
+                    .unwrap_or(f64::INFINITY);
+                (index, distance)
+            })
+            .collect::<Vec<_>>();
+        prioritized.sort_by(|left, right| left.1.total_cmp(&right.1));
+        for (index, (prioritized_index, _)) in indices.iter_mut().zip(prioritized) {
+            *index = prioritized_index;
+        }
+    }
 
-        if requires_redraw && let Some(messenger) = &self.messenger {
+    fn fallback_z_levels(&self, exact_z: u32) -> Vec<u32> {
+        let min_z = exact_z.saturating_sub(FALLBACK_LEVELS);
+        (min_z..exact_z).rev().collect()
+    }
+
+    fn fallback_tile_indices(&self, view: &MapView, exact_z: u32) -> Vec<WrappingTileIndex> {
+        let mut result = Vec::new();
+
+        for z in self.fallback_z_levels(exact_z) {
+            let Some(iter) = self.tile_schema.iter_tiles_at_z(view, z) else {
+                continue;
+            };
+
+            for index in iter {
+                push_unique(&mut result, index);
+            }
+        }
+
+        let Some(position) = view.projected_position() else {
+            return result;
+        };
+        let center = Point2::new(position.x(), position.y());
+        let mut prioritized = result
+            .into_iter()
+            .map(|index| {
+                let distance = self
+                    .tile_schema
+                    .tile_bbox(index)
+                    .map(|bbox| bbox.center().distance_sq(&center))
+                    .unwrap_or(f64::INFINITY);
+                (index, distance)
+            })
+            .collect::<Vec<_>>();
+        prioritized.sort_by(|left, right| {
+            left.0
+                .z
+                .cmp(&right.0.z)
+                .then_with(|| left.1.total_cmp(&right.1))
+        });
+
+        prioritized.into_iter().map(|(index, _)| index).collect()
+    }
+
+    fn exact_tiles_missing(&self, indices: &[WrappingTileIndex]) -> bool {
+        indices
+            .iter()
+            .any(|index| !self.tile_container.tile_provider.is_rendered(*index))
+    }
+
+    fn draw_tiles_by_indices(&self, indices: &[WrappingTileIndex], canvas: &mut dyn Canvas) {
+        let bundles: Vec<_> = indices
+            .iter()
+            .filter_map(|index| self.tile_container.tile_provider.rendered_tile(*index))
+            .collect();
+
+        if bundles.is_empty() {
+            return;
+        }
+
+        let to_render: Vec<_> = bundles
+            .iter()
+            .map(|bundle| BundleToDraw::new(&**bundle, 1.0, Vector2::default()))
+            .collect();
+
+        canvas.draw_bundles(&to_render, RenderOptions::default());
+    }
+
+    fn request_redraw(&self) {
+        if let Some(messenger) = &self.messenger {
             messenger.request_redraw();
         }
     }
@@ -104,36 +237,145 @@ impl RasterTileLayer {
         tile_loader: Arc<dyn RasterTileLoader>,
         tiles: Arc<TilesContainer<(), RasterTileProvider>>,
         messenger: Option<Arc<dyn Messenger>>,
+        mut request: TileLoadRequest,
+        scheduled_at: web_time::Instant,
+        _guard: TileLoadGuard,
     ) {
-        if tiles.tile_provider.set_loading(index) {
-            // Already loading
+        let started_at = web_time::Instant::now();
+        log_slow_tile_stage(
+            "task_queue",
+            started_at.duration_since(scheduled_at),
+            index.into(),
+        );
+        let request_id = request.request_id;
+        let load_result = tokio::select! {
+            _ = request.cancellation.changed() => {
+                tiles.tile_provider.set_cancelled(index, request_id);
+                if let Some(messenger) = &messenger {
+                    messenger.request_redraw();
+                }
+                return;
+            }
+            result = load_tile_with_timeout(tile_loader, index.into()) => result,
+        };
+
+        log::trace!(
+            "Tile load finished total_ms={} z={} x={} y={}",
+            started_at.elapsed().as_millis(),
+            index.z,
+            index.x,
+            index.y
+        );
+
+        if *request.cancellation.borrow() {
+            tiles.tile_provider.set_cancelled(index, request_id);
+            if let Some(messenger) = &messenger {
+                messenger.request_redraw();
+            }
             return;
         }
 
-        let load_result = tile_loader.load(index.into()).await;
-
         match load_result {
             Ok(decoded_image) => {
-                tiles.tile_provider.set_loaded(index, decoded_image);
+                log::trace!(
+                    "Tile decoded z={} x={} y={} bytes={}",
+                    index.z,
+                    index.x,
+                    index.y,
+                    decoded_image.byte_size()
+                );
+                tiles
+                    .tile_provider
+                    .set_loaded(index, request_id, decoded_image);
 
                 if let Some(messenger) = messenger {
                     messenger.request_redraw();
                 }
             }
             Err(err) => {
-                log::debug!("Failed to load tile: {err}");
-                tiles.tile_provider.set_error(index);
+                log::trace!(
+                    "Tile load failed z={} x={} y={} error={err}",
+                    index.z,
+                    index.x,
+                    index.y
+                );
+                let retry_after = tiles.tile_provider.set_error(index, request_id);
+
+                if let Some(messenger) = messenger {
+                    messenger.request_redraw();
+                    if let Some(retry_after) = retry_after {
+                        schedule_tile_retry(
+                            messenger,
+                            std::time::Duration::from_millis(retry_after.as_millis() as u64),
+                        );
+                    }
+                }
             }
         }
+
+        drop(request);
+    }
+
+    fn schedule_tile_load(
+        index: WrappingTileIndex,
+        visible: bool,
+        tile_loader: Arc<dyn RasterTileLoader>,
+        tiles: Arc<TilesContainer<(), RasterTileProvider>>,
+        messenger: Option<Arc<dyn Messenger>>,
+    ) {
+        let Some(request) = tiles.tile_provider.begin_load(index, visible) else {
+            return;
+        };
+        let scheduled_at = web_time::Instant::now();
+        let guard = TileLoadGuard {
+            index,
+            request_id: request.request_id,
+            tiles: tiles.clone(),
+        };
+        async_runtime::spawn(async move {
+            Self::load_tile(
+                index,
+                tile_loader,
+                tiles,
+                messenger,
+                request,
+                scheduled_at,
+                guard,
+            )
+            .await;
+        });
     }
 
     /// Preload tiles for the given `view`.
     pub async fn load_tiles(&self, view: &MapView) {
         if let Some(iter) = self.tile_schema.iter_tiles(view) {
-            for index in iter {
-                let tile_provider = self.tile_loader.clone();
-                let messenger = self.messenger.clone();
-                Self::load_tile(index, tile_provider, self.tile_container.clone(), messenger).await;
+            let indices = iter.collect::<Vec<_>>();
+            self.tile_container
+                .tile_provider
+                .update_desired_tiles(&indices);
+            for batch in indices.chunks(MAX_CONCURRENT_TILE_LOADS) {
+                let loads = batch
+                    .iter()
+                    .copied()
+                    .filter_map(|index| {
+                        let request = self.tile_container.tile_provider.begin_load(index, true)?;
+                        let guard = TileLoadGuard {
+                            index,
+                            request_id: request.request_id,
+                            tiles: self.tile_container.clone(),
+                        };
+                        Some(Self::load_tile(
+                            index,
+                            self.tile_loader.clone(),
+                            self.tile_container.clone(),
+                            self.messenger.clone(),
+                            request,
+                            web_time::Instant::now(),
+                            guard,
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                join_all(loads).await;
             }
         }
     }
@@ -142,36 +384,120 @@ impl RasterTileLayer {
     pub fn tile_schema(&self) -> &TileSchema {
         &self.tile_schema
     }
+
+    #[allow(missing_docs)]
+    pub fn stats(&self) -> RasterTileStats {
+        let mut stats = self.tile_container.tile_provider.stats();
+        stats.displayed_tiles = self.tile_container.tiles.lock().len();
+        stats
+    }
 }
 
 impl Layer for RasterTileLayer {
     fn render(&self, view: &MapView, canvas: &mut dyn Canvas) {
-        self.update_displayed_tiles(view, canvas);
+        let exact_indices = self.visible_tile_indices(view);
+
+        if exact_indices.is_empty() {
+            return;
+        }
+
+        let needs_more_exact_pack_frames = self
+            .tile_container
+            .tile_provider
+            .pack_tiles(&exact_indices, canvas);
+
+        let requires_redraw = self
+            .tile_container
+            .update_displayed_tiles(&exact_indices, ());
+
+        let exact_z = exact_indices[0].z;
+        let exact_missing = self.exact_tiles_missing(&exact_indices);
+
+        let mut needs_more_fallback_pack_frames = false;
+
+        if exact_missing {
+            let fallback_indices = self.fallback_tile_indices(view, exact_z);
+
+            needs_more_fallback_pack_frames = self
+                .tile_container
+                .tile_provider
+                .pack_tiles(&fallback_indices, canvas);
+
+            self.draw_tiles_by_indices(&fallback_indices, canvas);
+        }
 
         let displayed_tiles = self.tile_container.tiles.lock();
-        let to_render: Vec<_> = displayed_tiles
-            .values()
-            .map(|v| BundleToDraw::new(&*v.bundle, v.opacity, Vector2::default()))
-            .collect();
+        canvas.draw_bundle_source(
+            &TileBundleSource::new(&displayed_tiles),
+            RenderOptions::default(),
+        );
 
-        canvas.draw_bundles(&to_render, RenderOptions::default());
+        if requires_redraw || needs_more_exact_pack_frames || needs_more_fallback_pack_frames {
+            self.request_redraw();
+        }
     }
 
     fn prepare(&self, view: &MapView) {
-        if let Some(iter) = self.tile_schema.iter_tiles(view) {
-            for index in iter {
-                let tile_provider = self.tile_loader.clone();
-                let container = self.tile_container.clone();
-                let messenger = self.messenger.clone();
-                crate::async_runtime::spawn(async move {
-                    Self::load_tile(index, tile_provider, container, messenger).await;
-                });
-            }
+        let mut exact_indices = self.visible_tile_indices(view);
+
+        if exact_indices.is_empty() {
+            return;
+        }
+
+        let exact_z = exact_indices[0].z;
+        let exact_missing = self.exact_tiles_missing(&exact_indices);
+        if exact_missing {
+            self.prioritize_center_tiles(&mut exact_indices, view);
+        }
+
+        let fallback_indices = if exact_missing {
+            self.fallback_tile_indices(view, exact_z)
+        } else {
+            Vec::new()
+        };
+        let mut desired_indices = exact_indices.clone();
+        for index in &fallback_indices {
+            push_unique(&mut desired_indices, *index);
+        }
+        self.tile_container
+            .tile_provider
+            .update_desired_tiles(&desired_indices);
+
+        for fallback_index in fallback_indices {
+            Self::schedule_tile_load(
+                fallback_index,
+                false,
+                self.tile_loader.clone(),
+                self.tile_container.clone(),
+                self.messenger.clone(),
+            );
+        }
+
+        for index in exact_indices {
+            Self::schedule_tile_load(
+                index,
+                true,
+                self.tile_loader.clone(),
+                self.tile_container.clone(),
+                self.messenger.clone(),
+            );
         }
     }
 
     fn set_messenger(&mut self, messenger: Arc<dyn Messenger>) {
         self.messenger = Some(messenger);
+    }
+
+    fn reset_renderer_cache(&mut self) {
+        self.tile_container.reset_renderer_cache();
+        self.tile_container.tile_provider.reset_renderer_cache();
+    }
+
+    fn trim_memory(&mut self, aggressive: bool) {
+        self.tile_container.tile_provider.trim_memory(aggressive);
+        if aggressive {
+            self.tile_container.trim_memory();
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -188,5 +514,105 @@ impl Layer for RasterTileLayer {
 
     fn attribution(&self) -> Option<Attribution> {
         self.attribution.clone()
+    }
+}
+
+struct TileLoadGuard {
+    index: WrappingTileIndex,
+    request_id: u64,
+    tiles: Arc<TilesContainer<(), RasterTileProvider>>,
+}
+
+impl Drop for TileLoadGuard {
+    fn drop(&mut self) {
+        self.tiles
+            .tile_provider
+            .set_cancelled(self.index, self.request_id);
+    }
+}
+
+fn push_unique(indices: &mut Vec<WrappingTileIndex>, index: WrappingTileIndex) {
+    if !indices.contains(&index) {
+        indices.push(index);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn load_tile_with_timeout(
+    tile_loader: Arc<dyn RasterTileLoader>,
+    index: TileIndex,
+) -> Result<DecodedImage, GalileoError> {
+    wait_for_tile(
+        tile_loader.load(index),
+        std::time::Duration::from_secs(30),
+        index,
+    )
+    .await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn wait_for_tile(
+    future: impl std::future::Future<Output = Result<DecodedImage, GalileoError>>,
+    timeout: std::time::Duration,
+    index: TileIndex,
+) -> Result<DecodedImage, GalileoError> {
+    let started = web_time::Instant::now();
+    match tokio::time::timeout(timeout, future).await {
+        Ok(result) => result,
+        Err(_) => {
+            log_slow_tile_stage("request_timeout", started.elapsed(), index);
+            Err(GalileoError::Generic("tile request timed out".to_owned()))
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn load_tile_with_timeout(
+    tile_loader: Arc<dyn RasterTileLoader>,
+    index: TileIndex,
+) -> Result<DecodedImage, GalileoError> {
+    tile_loader.load(index).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn schedule_tile_retry(messenger: Arc<dyn Messenger>, retry_after: std::time::Duration) {
+    async_runtime::spawn(async move {
+        tokio::time::sleep(retry_after).await;
+        messenger.request_redraw();
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn schedule_tile_retry(messenger: Arc<dyn Messenger>, retry_after: std::time::Duration) {
+    use wasm_bindgen::JsCast;
+    let Some(window) = web_sys::window() else {
+        log::warn!("Cannot schedule raster tile retry without a browser window");
+        return;
+    };
+    let callback = wasm_bindgen::closure::Closure::once(move || messenger.request_redraw());
+    let delay = retry_after.as_millis().min(i32::MAX as u128) as i32;
+    match window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        delay,
+    ) {
+        Ok(_) => callback.forget(),
+        Err(error) => log::warn!("Cannot schedule raster tile retry: {error:?}"),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_tile_load_is_timed_out() {
+        let result = wait_for_tile(
+            std::future::pending::<Result<DecodedImage, GalileoError>>(),
+            std::time::Duration::from_millis(5),
+            TileIndex::new(1, 1, 1),
+        )
+        .await;
+
+        assert!(result.is_err());
     }
 }

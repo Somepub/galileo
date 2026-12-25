@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use futures::future::AbortHandle;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Weak};
 
@@ -6,8 +7,10 @@ use galileo_mvt::MvtTile;
 use quick_cache::unsync::Cache;
 use quick_cache::{DefaultHashBuilder, Lifecycle, Weighter};
 use tokio::sync::OnceCell;
+use web_time::Instant;
 
 use crate::layer::vector_tile_layer::tile_provider::VtStyleId;
+use crate::layer::vector_tile_layer::tile_provider::loader::TileLoadError;
 use crate::render::PackedBundle;
 use crate::render::render_bundle::RenderBundle;
 use crate::tile_schema::TileIndex;
@@ -18,7 +21,7 @@ const AVG_TILE_SIZE: usize = 2 * 2usize.pow(20);
 #[derive(Debug, Clone)]
 pub enum MvtTileState {
     Loaded(Arc<MvtTile>),
-    Error(),
+    Error(TileLoadError),
 }
 
 #[derive(Clone)]
@@ -26,7 +29,10 @@ pub enum PreparedTileState {
     Loading,
     Loaded(Arc<RenderBundle>),
     Packed(Arc<dyn PackedBundle>),
-    Error,
+    Error {
+        retry_at: Option<Instant>,
+        retry_count: u8,
+    },
 }
 
 impl Debug for PreparedTileState {
@@ -35,7 +41,14 @@ impl Debug for PreparedTileState {
             PreparedTileState::Loading => write!(f, "PreparedTileState::Loading"),
             PreparedTileState::Loaded(_) => write!(f, "PreparedTileState::Loaded"),
             PreparedTileState::Packed(_) => write!(f, "PreparedTileState::Packed"),
-            PreparedTileState::Error => write!(f, "PreparedTileState::Error"),
+            PreparedTileState::Error {
+                retry_at,
+                retry_count,
+            } => f
+                .debug_struct("PreparedTileState::Error")
+                .field("retry_at", retry_at)
+                .field("retry_count", retry_count)
+                .finish(),
         }
     }
 }
@@ -43,9 +56,11 @@ impl Debug for PreparedTileState {
 struct TileStoreEntry {
     mvt_tile: Arc<OnceCell<MvtTileState>>,
     prepared_tile: PreparedTileState,
+    abort: Option<AbortHandle>,
 }
 
 pub(super) struct TileStore {
+    visible: HashMap<(TileIndex, VtStyleId), TileStoreEntry>,
     mvt_tiles: HashMap<TileIndex, Weak<OnceCell<MvtTileState>>, ahash::RandomState>,
     processed: Cache<
         (TileIndex, VtStyleId),
@@ -59,6 +74,7 @@ pub(super) struct TileStore {
 impl Default for TileStore {
     fn default() -> Self {
         Self {
+            visible: HashMap::new(),
             mvt_tiles: HashMap::default(),
             processed: Cache::with(
                 DEFAULT_CACHE_CAPACITY / AVG_TILE_SIZE,
@@ -74,10 +90,11 @@ impl Default for TileStore {
 struct TileWeighter;
 
 impl Weighter<(TileIndex, VtStyleId), TileStoreEntry> for TileWeighter {
-    fn weight(&self, _key: &(TileIndex, VtStyleId), val: &TileStoreEntry) -> u32 {
+    fn weight(&self, _key: &(TileIndex, VtStyleId), val: &TileStoreEntry) -> u64 {
         match &val.prepared_tile {
-            PreparedTileState::Loaded(v) => v.world_set.approx_buffer_size() as u32,
-            _ => AVG_TILE_SIZE as u32,
+            PreparedTileState::Loaded(v) => v.world_set.approx_buffer_size() as u64,
+            PreparedTileState::Packed(v) => v.memory_size_bytes().max(1),
+            _ => AVG_TILE_SIZE as u64,
         }
     }
 }
@@ -91,10 +108,6 @@ struct TileStoreLcState {
 
 impl Lifecycle<(TileIndex, VtStyleId), TileStoreEntry> for TileStoreLc {
     type RequestState = TileStoreLcState;
-
-    fn begin_request(&self) -> Self::RequestState {
-        TileStoreLcState::default()
-    }
 
     fn on_evict(
         &self,
@@ -122,7 +135,27 @@ impl TileStore {
     }
 
     pub fn contains(&self, tile_index: TileIndex, style_id: VtStyleId) -> bool {
-        self.processed.peek(&(tile_index, style_id)).is_some()
+        self.visible
+            .get(&(tile_index, style_id))
+            .or_else(|| self.processed.peek(&(tile_index, style_id)))
+            .is_some_and(|entry| match &entry.prepared_tile {
+                PreparedTileState::Error {
+                    retry_at: Some(retry_at),
+                    ..
+                } => *retry_at > Instant::now(),
+                _ => true,
+            })
+    }
+
+    pub fn retry_count(&self, tile_index: TileIndex, style_id: VtStyleId) -> u8 {
+        self.visible
+            .get(&(tile_index, style_id))
+            .or_else(|| self.processed.peek(&(tile_index, style_id)))
+            .map(|entry| match &entry.prepared_tile {
+                PreparedTileState::Error { retry_count, .. } => *retry_count,
+                _ => 0,
+            })
+            .unwrap_or(0)
     }
 
     pub fn start_loading_tile(
@@ -134,15 +167,22 @@ impl TileStore {
             .mvt_tiles
             .get(&index)
             .and_then(|v| v.upgrade())
+            .filter(|cell| {
+                !matches!(
+                    cell.get(),
+                    Some(MvtTileState::Error(TileLoadError::Network))
+                )
+            })
             .unwrap_or_default();
         self.mvt_tiles.insert(index, Arc::downgrade(&tile_cell));
 
         let entry = TileStoreEntry {
             mvt_tile: tile_cell.clone(),
             prepared_tile: PreparedTileState::Loading,
+            abort: None,
         };
 
-        self.insert_entry(index, style_id, entry);
+        self.visible.insert((index, style_id), entry);
 
         tile_cell
     }
@@ -154,12 +194,20 @@ impl TileStore {
         mvt_tile: Arc<OnceCell<MvtTileState>>,
         tile_state: PreparedTileState,
     ) {
-        let entry = TileStoreEntry {
-            mvt_tile,
-            prepared_tile: tile_state,
-        };
-
-        self.insert_entry(tile_index, style_id, entry);
+        if let Some(entry) = self.visible.get_mut(&(tile_index, style_id)) {
+            entry.mvt_tile = mvt_tile;
+            entry.prepared_tile = tile_state;
+        } else {
+            self.insert_entry(
+                tile_index,
+                style_id,
+                TileStoreEntry {
+                    mvt_tile,
+                    prepared_tile: tile_state,
+                    abort: None,
+                },
+            );
+        }
     }
 
     pub fn get_prepared(
@@ -167,13 +215,16 @@ impl TileStore {
         index: TileIndex,
         style_id: VtStyleId,
     ) -> Option<(Arc<RenderBundle>, Arc<OnceCell<MvtTileState>>)> {
-        self.processed.get(&(index, style_id)).and_then(|entry| {
-            if let PreparedTileState::Loaded(tile) = &entry.prepared_tile {
-                Some((tile.clone(), entry.mvt_tile.clone()))
-            } else {
-                None
-            }
-        })
+        self.visible
+            .get(&(index, style_id))
+            .or_else(|| self.processed.get(&(index, style_id)))
+            .and_then(|entry| {
+                if let PreparedTileState::Loaded(tile) = &entry.prepared_tile {
+                    Some((tile.clone(), entry.mvt_tile.clone()))
+                } else {
+                    None
+                }
+            })
     }
 
     pub fn get_packed(
@@ -181,13 +232,16 @@ impl TileStore {
         index: TileIndex,
         style_id: VtStyleId,
     ) -> Option<Arc<dyn PackedBundle>> {
-        self.processed.get(&(index, style_id)).and_then(|entry| {
-            if let PreparedTileState::Packed(tile) = &entry.prepared_tile {
-                Some(tile.clone())
-            } else {
-                None
-            }
-        })
+        self.visible
+            .get(&(index, style_id))
+            .or_else(|| self.processed.get(&(index, style_id)))
+            .and_then(|entry| {
+                if let PreparedTileState::Packed(tile) = &entry.prepared_tile {
+                    Some(tile.clone())
+                } else {
+                    None
+                }
+            })
     }
 
     pub fn get_mvt_tile(&self, index: TileIndex) -> Option<Arc<MvtTile>> {
@@ -203,9 +257,9 @@ impl TileStore {
     }
 
     fn insert_entry(&mut self, index: TileIndex, style_id: VtStyleId, entry: TileStoreEntry) {
-        let lc = self
-            .processed
-            .insert_with_lifecycle((index, style_id), entry);
+        let mut lc = TileStoreLcState::default();
+        self.processed
+            .insert_with_lifecycle((index, style_id), entry, &mut lc);
 
         for index in lc.evicted {
             self.on_bundle_evicted(index)
@@ -221,6 +275,91 @@ impl TileStore {
             self.mvt_tiles.remove(&tile_index);
         }
     }
+
+    /// Pins the current viewport independently of the bounded offscreen cache.
+    pub(super) fn set_visible(&mut self, indices: &[TileIndex], style_id: VtStyleId) {
+        let needed: HashSet<_> = indices
+            .iter()
+            .copied()
+            .map(|index| (index, style_id))
+            .collect();
+        let discarded: Vec<_> = self
+            .visible
+            .keys()
+            .filter(|key| !needed.contains(key))
+            .copied()
+            .collect();
+        for key in discarded {
+            if let Some(mut entry) = self.visible.remove(&key) {
+                if let Some(abort) = entry.abort.take() {
+                    abort.abort();
+                }
+                match entry.prepared_tile {
+                    PreparedTileState::Packed(_) | PreparedTileState::Error { .. } => {
+                        self.insert_entry(key.0, key.1, entry)
+                    }
+                    _ => {
+                        drop(entry);
+                        self.on_bundle_evicted(key.0);
+                    }
+                }
+            }
+        }
+        for key in needed {
+            if !self.visible.contains_key(&key)
+                && let Some((_, entry)) = self.processed.remove(&key)
+            {
+                self.visible.insert(key, entry);
+            }
+        }
+        self.mvt_tiles.retain(|_, cell| cell.strong_count() > 0);
+    }
+
+    /// Associates cancellation with a reserved load, so panning releases queued work.
+    pub(super) fn set_abort(&mut self, index: TileIndex, style_id: VtStyleId, abort: AbortHandle) {
+        if let Some(entry) = self.visible.get_mut(&(index, style_id)) {
+            entry.abort = Some(abort);
+        }
+    }
+
+    /// Cancels a removed layer's work and releases its cached preparations.
+    pub(super) fn drop_style(&mut self, style_id: VtStyleId) {
+        let keys: Vec<_> = self
+            .visible
+            .keys()
+            .filter(|key| key.1 == style_id)
+            .copied()
+            .collect();
+        for key in keys {
+            if let Some(mut entry) = self.visible.remove(&key)
+                && let Some(abort) = entry.abort.take()
+            {
+                abort.abort();
+            }
+        }
+        let keys: Vec<_> = self
+            .processed
+            .iter()
+            .filter(|(key, _)| key.1 == style_id)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in keys {
+            self.processed.remove(&key);
+        }
+        self.mvt_tiles.retain(|_, cell| cell.strong_count() > 0);
+    }
+
+    /// Removes all device-dependent data and cancels outstanding loads.
+    pub(super) fn reset_renderer_cache(&mut self) {
+        for entry in self.visible.values_mut() {
+            if let Some(abort) = entry.abort.take() {
+                abort.abort();
+            }
+        }
+        self.visible.clear();
+        self.processed.clear();
+        self.mvt_tiles.clear();
+    }
 }
 
 #[cfg(test)]
@@ -234,8 +373,102 @@ mod tests {
         bundle
     }
 
+    struct SizedBundle(u64);
+    impl PackedBundle for SizedBundle {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn memory_size_bytes(&self) -> u64 {
+            self.0
+        }
+    }
+
     fn tile_with_size(size: u64) -> PreparedTileState {
-        PreparedTileState::Loaded(Arc::new(render_bundle(size as usize)))
+        PreparedTileState::Packed(Arc::new(SizedBundle(size)))
+    }
+
+    #[test]
+    fn pending_tiles_survive_cache_pressure() {
+        let mut store = TileStore::with_capacity(AVG_TILE_SIZE * 2);
+        let style = VtStyleId::next_id();
+        for x in 0..8 {
+            store.start_loading_tile(TileIndex::new(x, 0, 4), style);
+        }
+        for x in 0..8 {
+            assert!(
+                store.contains(TileIndex::new(x, 0, 4), style),
+                "pending tile {x} was evicted"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_prepared_tile_remains_available_for_upload() {
+        let mut store = TileStore::with_capacity(1_000_000);
+        let style = VtStyleId::next_id();
+        let index = TileIndex::new(0, 0, 0);
+        let cell = store.start_loading_tile(index, style);
+        store.store_tile(
+            index,
+            style,
+            cell,
+            PreparedTileState::Loaded(Arc::new(render_bundle(2_000_000))),
+        );
+        assert!(store.get_prepared(index, style).is_some());
+    }
+
+    #[test]
+    fn visible_packed_tiles_are_not_rejected_by_the_offscreen_budget() {
+        let mut store = TileStore::with_capacity(1_000_000);
+        let style = VtStyleId::next_id();
+        let index = TileIndex::new(0, 0, 0);
+        let cell = store.start_loading_tile(index, style);
+        store.store_tile(index, style, cell, tile_with_size(2_000_000));
+        assert!(store.get_packed(index, style).is_some());
+    }
+
+    #[test]
+    fn moving_the_viewport_cancels_obsolete_requests() {
+        let mut store = TileStore::default();
+        let style = VtStyleId::next_id();
+        let index = TileIndex::new(0, 0, 1);
+        store.start_loading_tile(index, style);
+        let (abort, _) = AbortHandle::new_pair();
+        store.set_abort(index, style, abort.clone());
+        store.set_visible(&[TileIndex::new(1, 0, 1)], style);
+        assert!(abort.is_aborted());
+        assert!(!store.contains(index, style));
+    }
+
+    #[test]
+    fn removing_a_layer_cancels_its_pending_requests() {
+        let mut store = TileStore::default();
+        let style = VtStyleId::next_id();
+        let index = TileIndex::new(0, 0, 1);
+        store.start_loading_tile(index, style);
+        let (abort, _) = AbortHandle::new_pair();
+        store.set_abort(index, style, abort.clone());
+        store.drop_style(style);
+        assert!(abort.is_aborted());
+        assert!(!store.contains(index, style));
+    }
+
+    #[test]
+    fn completed_tiles_are_reused_when_the_viewport_returns() {
+        let mut store = TileStore::with_capacity(1_000_000);
+        let style = VtStyleId::next_id();
+        let index = TileIndex::new(0, 0, 0);
+        let cell = store.start_loading_tile(index, style);
+        store.store_tile(index, style, cell, tile_with_size(100_000));
+        let packed = store.get_packed(index, style).unwrap();
+        store.set_visible(&[], style);
+        assert!(!store.visible.contains_key(&(index, style)));
+        store.set_visible(&[index], style);
+        assert!(Arc::ptr_eq(
+            &packed,
+            &store.get_packed(index, style).unwrap()
+        ));
+        assert!(store.visible.contains_key(&(index, style)));
     }
 
     #[test]
@@ -264,6 +497,7 @@ mod tests {
             let prepared_tile = tile_with_size(ITEM_SIZE);
 
             store.store_tile(index, style_id, mvt_cell, prepared_tile);
+            store.set_visible(&[], style_id);
         }
 
         assert!(
@@ -298,6 +532,7 @@ mod tests {
             let prepared_tile = tile_with_size(ITEM_SIZE);
 
             store.store_tile(index, style_id, mvt_cell, prepared_tile);
+            store.set_visible(&[], style_id);
         }
 
         assert!(
@@ -327,6 +562,7 @@ mod tests {
                 let prepared_tile = tile_with_size(ITEM_SIZE);
 
                 store.store_tile(index, style_id, mvt_cell, prepared_tile);
+                store.set_visible(&[], style_id);
             }
         }
 

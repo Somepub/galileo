@@ -67,7 +67,7 @@ impl ImagePointSymbol {
     pub fn from_path(path: &str, offset: Vector2<f32>, scale: f32) -> Result<Self, GalileoError> {
         use galileo_types::cartesian::Size;
 
-        let image = image::io::Reader::open(path)?
+        let image = image::ImageReader::open(path)?
             .decode()
             .map_err(|_| GalileoError::ImageDecode)?;
 
@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn image_symbol_from_file() {
         let symbol = ImagePointSymbol::from_path(
-            "examples/data/pin-yellow.png",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pin-yellow.png"),
             Vector2::new(0.5, 1.0),
             1.0,
         )

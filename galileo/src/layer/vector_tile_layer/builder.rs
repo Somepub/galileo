@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use web_time::Duration;
 
 use bytes::Bytes;
 
@@ -17,6 +17,10 @@ use crate::layer::attribution::Attribution;
 use crate::layer::data_provider::{
     FileCacheController, FileCachePathModifier, PersistentCacheController, UrlSource,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::platform::native::vt_processor::ThreadVtProcessor;
+#[cfg(target_arch = "wasm32")]
+use crate::platform::web::{vt_processor::WebWorkerVtProcessor, web_workers::WebWorkerService};
 use crate::tile_schema::{TileIndex, TileSchemaBuilder};
 use crate::{Color, Messenger, TileSchema};
 
@@ -393,7 +397,7 @@ impl VectorTileLayerBuilder {
     ///             index.z, index.x, index.y
     ///         )
     ///     })
-    ///     .with_fade_in_duration(std::time::Duration::from_millis(500))
+    ///     .with_fade_in_duration(web_time::Duration::from_millis(500))
     ///     .build()?;
     /// # Ok::<(), galileo::error::GalileoError>(())
     /// ```
@@ -475,15 +479,12 @@ impl VectorTileLayerBuilder {
     fn create_processor(tile_schema: TileSchema) -> impl VectorTileProcessor {
         #[cfg(target_arch = "wasm32")]
         {
-            crate::platform::web::vt_processor::WebWorkerVtProcessor::new(
-                tile_schema.clone(),
-                crate::platform::web::web_workers::WebWorkerService::instance(),
-            )
+            WebWorkerVtProcessor::new(tile_schema.clone(), WebWorkerService::instance())
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            crate::platform::native::vt_processor::ThreadVtProcessor::new(tile_schema.clone())
+            ThreadVtProcessor::new(tile_schema.clone())
         }
     }
 

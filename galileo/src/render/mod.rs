@@ -7,8 +7,8 @@
 use std::any::Any;
 use std::borrow::Cow;
 
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 use galileo_types::cartesian::{Size, Vector2};
-use maybe_sync::{MaybeSend, MaybeSync};
 use render_bundle::RenderBundle;
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +18,7 @@ use crate::render::render_bundle::world_set::{DashArray, LineParameters};
 #[cfg(feature = "wgpu")]
 mod wgpu;
 #[cfg(feature = "wgpu")]
-pub use wgpu::{HorizonOptions, WgpuRenderer};
+pub use wgpu::{HorizonOptions, WgpuRenderer, WgpuRendererStats};
 
 pub mod point_paint;
 pub mod render_bundle;
@@ -43,16 +43,38 @@ pub trait Canvas {
     fn pack_bundle(&self, bundle: &RenderBundle) -> Box<dyn PackedBundle>;
     /// Render the bundles.
     fn draw_bundles(&mut self, bundles: &[BundleToDraw], options: RenderOptions);
+    /// Render bundles from a reusable source without requiring a temporary draw list.
+    fn draw_bundle_source(&mut self, source: &dyn BundleSource, options: RenderOptions) {
+        let mut bundles = Vec::with_capacity(source.len());
+        source.visit(&mut |bundle, opacity, offset| {
+            bundles.push(BundleToDraw::new(bundle, opacity, offset));
+        });
+        self.draw_bundles(&bundles, options);
+    }
     /// Render screen sets that were added previously by the `draw_bundles` calls.
     ///
     /// Returns `true` if canvas requires further animation (fading in or out some of the objects).
     fn draw_screen_sets(&mut self) -> bool;
 }
 
+/// Supplies packed bundles in their draw order without building a temporary `Vec`.
+pub trait BundleSource {
+    /// Number of bundles supplied by this source.
+    fn len(&self) -> usize;
+
+    /// Visits every bundle in the order it should be drawn.
+    fn visit<'a>(&'a self, visitor: &mut dyn FnMut(&'a dyn PackedBundle, f32, Vector2<f32>));
+}
+
 /// Packed render bundle ready to be drawn.
 pub trait PackedBundle: MaybeSend + MaybeSync {
     /// Used to convert from trait object into a specific type by the rendering backend.
     fn as_any(&self) -> &dyn Any;
+
+    #[allow(missing_docs)]
+    fn memory_size_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// Packed bundle that is ready to be renderred with the given parameters.
@@ -78,6 +100,28 @@ impl<'a> BundleToDraw<'a> {
             bundle,
             opacity,
             offset: Default::default(),
+        }
+    }
+}
+
+pub(crate) struct BundleSlice<'a> {
+    bundles: &'a [BundleToDraw<'a>],
+}
+
+impl<'a> BundleSlice<'a> {
+    pub(crate) fn new(bundles: &'a [BundleToDraw<'a>]) -> Self {
+        Self { bundles }
+    }
+}
+
+impl BundleSource for BundleSlice<'_> {
+    fn len(&self) -> usize {
+        self.bundles.len()
+    }
+
+    fn visit<'a>(&'a self, visitor: &mut dyn FnMut(&'a dyn PackedBundle, f32, Vector2<f32>)) {
+        for bundle in self.bundles {
+            visitor(bundle.bundle, bundle.opacity, bundle.offset);
         }
     }
 }

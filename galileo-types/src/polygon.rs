@@ -5,6 +5,7 @@ use crate::geometry::{
     CartesianGeometry2d, CartesianGeometry2dSpecialization, Geom, Geometry, GeometrySpecialization,
 };
 use crate::geometry_type::{CartesianSpace2d, GeometryType, PolygonGeometryType};
+use crate::impls;
 use crate::segment::Segment;
 
 /// Polygon geometry. Polygon consists of one outer contour, and zero or more inner contours.
@@ -56,8 +57,8 @@ where
                     _ => None,
                 })
             })
-            .collect::<Option<Vec<crate::impls::ClosedContour<Proj::OutPoint>>>>()?;
-        Some(Geom::Polygon(crate::impls::Polygon {
+            .collect::<Option<Vec<impls::ClosedContour<Proj::OutPoint>>>>()?;
+        Some(Geom::Polygon(impls::Polygon {
             outer_contour: outer_contour.into_closed()?,
             inner_contours,
         }))

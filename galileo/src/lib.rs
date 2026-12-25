@@ -81,6 +81,36 @@
 //! * [`controls`](control) that actually change state of the map or layers based on the user input.
 
 pub(crate) mod async_runtime;
+/// Target-independent marker traits for values that can cross thread boundaries.
+pub mod maybe_sync {
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Marker trait implemented for values that are safe to send between threads.
+    pub trait MaybeSend: Send {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl<T: Send + ?Sized> MaybeSend for T {}
+
+    #[cfg(target_arch = "wasm32")]
+    /// Marker trait used where native targets require `Send` but WebAssembly does not.
+    pub trait MaybeSend {}
+
+    #[cfg(target_arch = "wasm32")]
+    impl<T: ?Sized> MaybeSend for T {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Marker trait implemented for values that are safe to share between threads.
+    pub trait MaybeSync: Sync {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl<T: Sync + ?Sized> MaybeSync for T {}
+
+    #[cfg(target_arch = "wasm32")]
+    /// Marker trait used where native targets require `Sync` but WebAssembly does not.
+    pub trait MaybeSync {}
+
+    #[cfg(target_arch = "wasm32")]
+    impl<T: ?Sized> MaybeSync for T {}
+}
 mod color;
 pub mod control;
 pub mod decoded_image;
@@ -105,7 +135,7 @@ pub use color::Color;
 // Reexport galileo_types
 pub use galileo_types;
 pub use layer::feature_layer::symbol;
-pub use map::{LayerCollection, Map, MapBuilder};
+pub use map::{LayerCollection, Map, MapBuilder, MapReadGuard, MapWriteGuard, SharedMap};
 pub use messenger::{DummyMessenger, Messenger};
 pub use tile_schema::TileSchema;
 pub use view::MapView;

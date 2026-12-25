@@ -60,6 +60,25 @@ impl DecodedImage {
         }))
     }
 
+    #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+    pub(crate) fn decode_with_max_dimension(
+        bytes: &[u8],
+        max_dimension: u32,
+    ) -> Result<Self, GalileoError> {
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|_| GalileoError::ImageDecode)?;
+        let (width, height) = reader
+            .into_dimensions()
+            .map_err(|_| GalileoError::ImageDecode)?;
+        if width > max_dimension || height > max_dimension {
+            return Err(GalileoError::Generic(
+                "tile image dimensions exceed size limit".into(),
+            ));
+        }
+        Self::decode(bytes)
+    }
+
     /// Create a DecodedImage from a buffer of raw RGBA pixels.
     // #[cfg(not(target_arch = "wasm32"))]
     pub fn from_raw(
@@ -95,6 +114,17 @@ impl DecodedImage {
     /// Size of the image in pixels
     pub fn size(&self) -> Size<u32> {
         Size::new(self.width(), self.height())
+    }
+
+    /// Return the RGBA pixels when this image is backed by a raw bitmap.
+    ///
+    /// Images backed by a browser `ImageBitmap` do not expose pixel bytes.
+    pub fn as_raw(&self) -> Option<&[u8]> {
+        match &self.0 {
+            DecodedImageType::Bitmap { bytes, .. } => Some(bytes),
+            #[cfg(target_arch = "wasm32")]
+            DecodedImageType::JsImageBitmap { .. } => None,
+        }
     }
 }
 
@@ -140,7 +170,7 @@ mod serialization {
                         bytes,
                         dimensions.width(),
                         dimensions.height(),
-                        ColorType::Rgba8,
+                        ColorType::Rgba8.into(),
                     ) {
                         return Err(serde::ser::Error::custom(format!(
                             "failed to encode image to PNG: {err}"

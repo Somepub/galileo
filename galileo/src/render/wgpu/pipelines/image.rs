@@ -8,13 +8,14 @@ use wgpu::{
 
 use crate::render::RenderOptions;
 use crate::render::render_bundle::world_set::ImageVertex;
+use crate::render::wgpu::WgpuTexture;
 use crate::render::wgpu::pipelines::default_targets;
 use crate::render::wgpu::{DisplayInstance, pipelines};
 
 const INDICES: &[u16] = &[1, 0, 2, 1, 2, 3];
 
 pub struct WgpuImage {
-    pub texture_bind_group: Arc<BindGroup>,
+    pub texture: Arc<WgpuTexture>,
     pub vertex_buffer: wgpu::Buffer,
 }
 
@@ -69,17 +70,17 @@ impl ImagePipeline {
     pub fn create_image(
         &self,
         device: &Device,
-        texture: Arc<BindGroup>,
+        texture: Arc<WgpuTexture>,
         vertices: &[ImageVertex; 4],
     ) -> WgpuImage {
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Image vertex buffer"),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::VERTEX,
             contents: bytemuck::cast_slice(vertices),
         });
 
         WgpuImage {
-            texture_bind_group: texture,
+            texture,
             vertex_buffer,
         }
     }
@@ -97,7 +98,7 @@ impl ImagePipeline {
             render_pass.set_pipeline(&self.wgpu_pipeline);
         }
 
-        let bind_group: &BindGroup = &buffers.texture_bind_group;
+        let bind_group: &BindGroup = &buffers.texture.bind_group;
         render_pass.set_bind_group(1, bind_group, &[]);
         render_pass.set_vertex_buffer(0, buffers.vertex_buffer.slice(..));
         render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);

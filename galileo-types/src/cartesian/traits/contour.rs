@@ -95,13 +95,12 @@ mod tests {
     use super::*;
     use crate::cartesian::impls::Point2;
     use crate::contour::Contour;
-    use crate::impls::ClosedContour;
+    use crate::impls::{ClosedContour, Contour as ImplContour};
     use crate::segment::Segment;
 
     #[test]
     fn iter_points_closing() {
-        let contour =
-            crate::impls::Contour::open(vec![Point2::new(0.0, 0.0), Point2::new(1.0, 1.0)]);
+        let contour = ImplContour::open(vec![Point2::new(0.0, 0.0), Point2::new(1.0, 1.0)]);
         assert_eq!(contour.iter_points_closing().count(), 2);
         assert_eq!(
             contour.iter_points_closing().last().unwrap(),
@@ -120,11 +119,10 @@ mod tests {
 
     #[test]
     fn iter_segments() {
-        let contour = crate::impls::Contour::open(vec![Point2::new(0.0, 0.0)]);
+        let contour = ImplContour::open(vec![Point2::new(0.0, 0.0)]);
         assert_eq!(contour.iter_segments().count(), 0);
 
-        let contour =
-            crate::impls::Contour::open(vec![Point2::new(0.0, 0.0), Point2::new(1.0, 1.0)]);
+        let contour = ImplContour::open(vec![Point2::new(0.0, 0.0), Point2::new(1.0, 1.0)]);
         assert_eq!(contour.iter_segments().count(), 1);
         assert_eq!(
             contour.iter_segments().last().unwrap(),

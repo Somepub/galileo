@@ -1,15 +1,17 @@
 //! Vector tile loader stuff.
 
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 use bytes::Bytes;
 use galileo_mvt::MvtTile;
-use maybe_sync::{MaybeSend, MaybeSync};
 
 use crate::error::GalileoError;
 use crate::layer::data_provider::{PersistentCacheController, UrlSource};
+use crate::platform;
 use crate::platform::PlatformService;
 use crate::tile_schema::TileIndex;
 
 /// Error that can occur when trying to load a vector tile.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum TileLoadError {
     /// Could not connect to the remote server.
     Network,
@@ -58,7 +60,7 @@ impl WebVtLoader {
             return Err(TileLoadError::DoesNotExist);
         }
 
-        let bytes = crate::platform::instance()
+        let bytes = platform::instance()
             .load_bytes_from_url(url)
             .await
             .map_err(|err| match err {

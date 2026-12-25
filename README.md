@@ -196,12 +196,14 @@ Thanks @spencer741, @alexkirsz for your support!
 
 # License
 
-You can use this library without any worries as it is licensed under either of
+The [upstream Galileo project](https://github.com/galileo-map/galileo) is
+licensed under either of
 
 * Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
 * MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
 
-at your option.
+at your option. This Felrax-maintained fork is distributed under the MIT option.
+Felrax's modifications are maintained separately from upstream Galileo.
 
 # Community
 

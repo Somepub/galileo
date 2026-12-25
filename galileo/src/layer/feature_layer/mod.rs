@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
 
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 use galileo_types::cartesian::{
     CartesianPoint2d, NewCartesianPoint2d, NewCartesianPoint3d, Point2, Point3, Rect,
 };
@@ -13,7 +14,6 @@ use galileo_types::geo::impls::projection::{AddDimensionProjection, IdentityProj
 use galileo_types::geo::{ChainProjection, Crs, InvertedProjection, NewGeoPoint, Projection};
 use galileo_types::geometry::{CartesianGeometry2d, Geometry};
 use galileo_types::geometry_type::{CartesianSpace2d, CartesianSpace3d, GeoSpace2d};
-use maybe_sync::{MaybeSend, MaybeSync};
 use num_traits::AsPrimitive;
 use parking_lot::{Mutex, RwLock};
 
@@ -235,47 +235,45 @@ where
         let mut store = lod.bundles.lock();
         let dpi_scale_factor = view.dpi_scale_factor();
 
-        match store.required_update() {
-            UpdateType::All => {
-                for (id, feature) in self.features.iter() {
-                    store.with_bundle(
-                        |bundle| {
-                            if let Some(projected) = feature.geometry().project(&*projection) {
-                                self.symbol
-                                    .render(feature, &projected, lod.min_resolution, bundle);
-                            }
-
-                            id
-                        },
-                        dpi_scale_factor,
-                    );
-                }
+        let ids: Vec<_> = match store.required_update() {
+            UpdateType::All => self.features.iter().map(|(id, _)| id).collect(),
+            UpdateType::Selected(ids) => ids.into_iter().collect(),
+            UpdateType::None => Vec::new(),
+        };
+        let started = web_time::Instant::now();
+        let can_schedule_more = self.messenger.read().is_some();
+        let mut processed = 0;
+        for id in &ids {
+            if can_schedule_more
+                && (processed >= 256
+                    || (processed > 0 && started.elapsed() >= std::time::Duration::from_millis(4)))
+            {
+                break;
             }
-            UpdateType::Selected(ids) => {
-                for id in ids {
-                    let Some(feature) = self.features.get(id) else {
-                        continue;
-                    };
-                    store.with_bundle(
-                        |bundle| {
-                            if let Some(projected) = feature.geometry().project(&*projection) {
-                                self.symbol
-                                    .render(feature, &projected, lod.min_resolution, bundle);
-                            }
-
-                            id
-                        },
-                        dpi_scale_factor,
-                    );
-                }
-            }
-            UpdateType::None => {}
+            processed += 1;
+            let Some(feature) = self.features.get(*id) else {
+                continue;
+            };
+            store.with_bundle(
+                |bundle| {
+                    if let Some(projected) = feature.geometry().project(&*projection) {
+                        self.symbol
+                            .render(feature, &projected, lod.min_resolution, bundle);
+                    }
+                    *id
+                },
+                dpi_scale_factor,
+            );
         }
 
         store.pack(canvas);
+        if processed < ids.len() {
+            store.defer_updates(ids[processed..].iter().copied());
+            self.request_redraw();
+        }
 
-        canvas.draw_bundles(
-            &store.packed(),
+        canvas.draw_bundle_source(
+            &*store,
             RenderOptions {
                 antialias: self.options.use_antialiasing,
             },
@@ -385,6 +383,15 @@ where
         *self.messenger.write() = Some(messenger);
     }
 
+    fn reset_renderer_cache(&mut self) {
+        self.drop_render_cache();
+    }
+
+    fn trim_memory(&mut self, aggressive: bool) {
+        self.drop_render_cache();
+        self.symbol.trim_memory(aggressive);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -448,6 +455,15 @@ where
         *self.messenger.write() = Some(messenger);
     }
 
+    fn reset_renderer_cache(&mut self) {
+        self.drop_render_cache();
+    }
+
+    fn trim_memory(&mut self, aggressive: bool) {
+        self.drop_render_cache();
+        self.symbol.trim_memory(aggressive);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -500,6 +516,15 @@ where
         *self.messenger.write() = Some(messenger);
     }
 
+    fn reset_renderer_cache(&mut self) {
+        self.drop_render_cache();
+    }
+
+    fn trim_memory(&mut self, aggressive: bool) {
+        self.drop_render_cache();
+        self.symbol.trim_memory(aggressive);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -510,5 +535,105 @@ where
 
     fn attribution(&self) -> Option<Attribution> {
         None
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::Color;
+    use crate::messenger::DummyMessenger;
+    use crate::render::point_paint::PointPaint;
+    use crate::render::render_bundle::RenderBundle;
+    use crate::render::{BundleSource, BundleToDraw, PackedBundle};
+    use galileo_types::cartesian::Size;
+    use galileo_types::geometry::Geom;
+
+    struct CountBundle(usize);
+    struct DotSymbol;
+    impl Symbol<GeoPoint2d> for DotSymbol {
+        fn render(
+            &self,
+            _: &GeoPoint2d,
+            geometry: &Geom<Point3>,
+            _: f64,
+            bundle: &mut RenderBundle,
+        ) {
+            if let Geom::Point(point) = geometry {
+                bundle.add_point(point, &PointPaint::dot(Color::BLACK), 1.0);
+            }
+        }
+    }
+    impl PackedBundle for CountBundle {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[derive(Default)]
+    struct CountCanvas(usize);
+    impl Canvas for CountCanvas {
+        fn size(&self) -> Size {
+            Size::new(100.0, 100.0)
+        }
+        fn pack_bundle(&self, bundle: &RenderBundle) -> Box<dyn PackedBundle> {
+            Box::new(CountBundle(bundle.world_set.points.len()))
+        }
+        fn draw_bundles(&mut self, _: &[BundleToDraw], _: RenderOptions) {}
+        fn draw_bundle_source(&mut self, source: &dyn BundleSource, _: RenderOptions) {
+            self.0 = 0;
+            source.visit(&mut |bundle, _, _| {
+                self.0 += bundle.as_any().downcast_ref::<CountBundle>().unwrap().0
+            });
+        }
+        fn draw_screen_sets(&mut self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn batches_complete_and_preserve_updates_and_removals() {
+        let points: Vec<_> = (0..400)
+            .map(|index| GeoPoint2d::latlon(59.0, 24.0 + index as f64 * 0.00001))
+            .collect();
+        let mut layer: FeatureLayer<_, _, _, GeoSpace2d> =
+            FeatureLayer::new(points, DotSymbol, Crs::EPSG3857);
+        layer.set_messenger(Arc::new(DummyMessenger {}));
+        let view = MapView::new(&GeoPoint2d::latlon(59.0, 24.0), 1.0);
+        let mut canvas = CountCanvas::default();
+        layer.render(&view, &mut canvas);
+        assert!(canvas.0 > 0 && canvas.0 < 400, "first batch={}", canvas.0);
+        let removed_during_batch = layer.features().iter().next().unwrap().0;
+        layer.features_mut().remove(removed_during_batch);
+        layer.update_feature(removed_during_batch);
+        for _ in 0..500 {
+            layer.render(&view, &mut canvas);
+        }
+        assert_eq!(canvas.0, 399);
+        let id = layer.features().iter().next().unwrap().0;
+        layer.update_feature(id);
+        for _ in 0..500 {
+            layer.render(&view, &mut canvas);
+        }
+        assert_eq!(canvas.0, 399);
+        layer.features_mut().remove(id);
+        layer.update_feature(id);
+        for _ in 0..500 {
+            layer.render(&view, &mut canvas);
+        }
+        assert_eq!(canvas.0, 398);
+    }
+
+    #[test]
+    fn renders_all_features_without_a_redraw_messenger() {
+        let points: Vec<_> = (0..400)
+            .map(|index| GeoPoint2d::latlon(59.0, 24.0 + index as f64 * 0.00001))
+            .collect();
+        let layer: FeatureLayer<_, _, _, GeoSpace2d> =
+            FeatureLayer::new(points, DotSymbol, Crs::EPSG3857);
+        let view = MapView::new(&GeoPoint2d::latlon(59.0, 24.0), 1.0);
+        let mut canvas = CountCanvas::default();
+        layer.render(&view, &mut canvas);
+        assert_eq!(canvas.0, 400);
     }
 }

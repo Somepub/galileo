@@ -59,6 +59,10 @@ impl PersistentCacheController<str, Bytes> for FileCacheController {
             }
         }
     }
+
+    fn remove(&self, key: &str) {
+        let _ = std::fs::remove_file(self.get_file_path(key));
+    }
 }
 
 impl FileCacheController {

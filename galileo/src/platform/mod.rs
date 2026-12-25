@@ -8,6 +8,9 @@ use bytes::Bytes;
 use crate::decoded_image::DecodedImage;
 use crate::error::GalileoError;
 
+pub(crate) const MAX_TILE_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_TILE_IMAGE_DIMENSION: u32 = 2048;
+
 /// Service providing some platform specific functions in a generic way.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -20,11 +23,38 @@ pub trait PlatformService {
     /// Loads a byte array from the given url.
     async fn load_bytes_from_url(&self, url: &str) -> Result<bytes::Bytes, GalileoError>;
 
+    #[allow(missing_docs)]
+    async fn load_tile_bytes_from_url(&self, url: &str) -> Result<Bytes, GalileoError> {
+        let bytes = self.load_bytes_from_url(url).await?;
+        if bytes.len() > MAX_TILE_DOWNLOAD_BYTES {
+            return Err(GalileoError::Generic(
+                "tile response exceeds size limit".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
     /// Decodes an image from raw byte data
     ///
     /// Raw bytes may contain in any supported format. The list of formats depends on the platform.
     // TODO: LIST the supported formats
     async fn decode_image(&self, imaage_data: Bytes) -> Result<DecodedImage, GalileoError>;
+
+    #[allow(missing_docs)]
+    async fn decode_tile_image(&self, image_data: Bytes) -> Result<DecodedImage, GalileoError> {
+        if image_data.len() > MAX_TILE_DOWNLOAD_BYTES {
+            return Err(GalileoError::Generic(
+                "tile response exceeds size limit".into(),
+            ));
+        }
+        let image = self.decode_image(image_data).await?;
+        if image.width() > MAX_TILE_IMAGE_DIMENSION || image.height() > MAX_TILE_IMAGE_DIMENSION {
+            return Err(GalileoError::Generic(
+                "tile image dimensions exceed size limit".into(),
+            ));
+        }
+        Ok(image)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

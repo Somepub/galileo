@@ -112,10 +112,8 @@ mod tests {
             tile_schema: TileSchemaBuilder::web_mercator(0..5).build().unwrap(),
         };
 
-        let serialized =
-            bincode::serde::encode_to_vec(&payload, bincode::config::standard()).unwrap();
-        let (deserialized, _) =
-            bincode::serde::decode_from_slice(&serialized, bincode::config::standard()).unwrap();
+        let serialized = postcard::to_allocvec(&payload).unwrap();
+        let deserialized: WebWorkerRequestPayload = postcard::from_bytes(&serialized).unwrap();
 
         assert_eq!(payload, deserialized);
     }

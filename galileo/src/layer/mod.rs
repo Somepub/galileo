@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use maybe_sync::{MaybeSend, MaybeSync};
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 use parking_lot::RwLock;
 
 use crate::TileSchema;
@@ -39,6 +39,13 @@ pub trait Layer: MaybeSend + MaybeSync {
     /// Sets the messenger for the layer. Messenger is used to notify the application when the layer thinks it should
     /// be updated on the screen.
     fn set_messenger(&mut self, messenger: Arc<dyn Messenger>);
+    /// Invalidates GPU-backed resources retained by the layer.
+    ///
+    /// Implementations must keep CPU-side data and rebuild only resources tied to a renderer or
+    /// device that may no longer exist.
+    fn reset_renderer_cache(&mut self) {}
+    #[allow(missing_docs)]
+    fn trim_memory(&mut self, _aggressive: bool) {}
     /// A map stores layers as trait objects. This method can be used to convert the trait object into the concrete type.
     fn as_any(&self) -> &dyn Any;
     /// A map stores layers as trait objects. This method can be used to convert the trait object into the concrete type.
@@ -62,6 +69,14 @@ impl<T: Layer + 'static> Layer for Arc<RwLock<T>> {
 
     fn set_messenger(&mut self, messenger: Arc<dyn Messenger>) {
         self.write().set_messenger(messenger)
+    }
+
+    fn reset_renderer_cache(&mut self) {
+        self.write().reset_renderer_cache()
+    }
+
+    fn trim_memory(&mut self, aggressive: bool) {
+        self.write().trim_memory(aggressive)
     }
 
     fn as_any(&self) -> &dyn Any {

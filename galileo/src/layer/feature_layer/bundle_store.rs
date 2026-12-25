@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use galileo_types::cartesian::Vector2;
 
 use super::FeatureId;
 use crate::render::render_bundle::RenderBundle;
-use crate::render::{BundleToDraw, Canvas, PackedBundle};
+use crate::render::{BundleSource, Canvas, PackedBundle};
 
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub(super) struct BundleId(u64);
@@ -76,13 +77,6 @@ impl BundleStore {
         self.required_update.updated();
     }
 
-    pub(super) fn packed(&self) -> Vec<BundleToDraw<'_>> {
-        self.packed
-            .values()
-            .map(|v| BundleToDraw::with_opacity(&**v, 1.0))
-            .collect()
-    }
-
     pub(super) fn set_bundle_size_limit(&mut self, limit: usize) {
         self.bundle_size_limit = limit;
     }
@@ -150,5 +144,23 @@ impl BundleStore {
 
     pub(super) fn required_update(&mut self) -> UpdateType {
         std::mem::take(&mut self.required_update)
+    }
+
+    pub(super) fn defer_updates(&mut self, ids: impl IntoIterator<Item = FeatureId>) {
+        for id in ids {
+            self.required_update.update_feature(id);
+        }
+    }
+}
+
+impl BundleSource for BundleStore {
+    fn len(&self) -> usize {
+        self.packed.len()
+    }
+
+    fn visit<'a>(&'a self, visitor: &mut dyn FnMut(&'a dyn PackedBundle, f32, Vector2<f32>)) {
+        for bundle in self.packed.values() {
+            visitor(&**bundle, 1.0, Vector2::default());
+        }
     }
 }

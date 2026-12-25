@@ -179,17 +179,18 @@ impl Pipelines {
         &'a self,
         data: &'a WgpuScreenSetData,
         render_pass: &mut RenderPass<'a>,
+        antialiasing: bool,
         bundle_index: u32,
     ) {
         self.set_bindings(render_pass);
         match data {
             WgpuScreenSetData::Vertex(wgpu_vertex_buffers) => {
                 self.screen_set
-                    .render(wgpu_vertex_buffers, render_pass, bundle_index)
+                    .render(wgpu_vertex_buffers, render_pass, antialiasing, bundle_index)
             }
             WgpuScreenSetData::Image(wgpu_image) => {
                 self.screen_set_image
-                    .render(wgpu_image, render_pass, bundle_index)
+                    .render(wgpu_image, render_pass, antialiasing, bundle_index)
             }
         }
     }

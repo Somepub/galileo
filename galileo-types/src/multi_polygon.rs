@@ -6,11 +6,12 @@ use crate::geometry::{
 };
 use crate::geometry_type::{CartesianSpace2d, GeometryType, MultiPolygonGeometryType};
 use crate::impls::Polygon;
+use crate::polygon;
 
 /// Geometry consisting of several polygons.
 pub trait MultiPolygon {
     /// Polygon type.
-    type Polygon: crate::polygon::Polygon;
+    type Polygon: polygon::Polygon;
 
     /// Iterates over polygons.
     fn polygons(&self) -> impl Iterator<Item = &Self::Polygon>;
@@ -47,7 +48,7 @@ where
         + GeometryType<Type = MultiPolygonGeometryType, Space = CartesianSpace2d>
         + Geometry<Point = P>,
     Poly::Polygon: CartesianGeometry2d<P>,
-    <Poly::Polygon as crate::polygon::Polygon>::Contour: Contour<Point = P>,
+    <Poly::Polygon as polygon::Polygon>::Contour: Contour<Point = P>,
 {
     fn is_point_inside_spec<Other: CartesianPoint2d<Num = P::Num>>(
         &self,

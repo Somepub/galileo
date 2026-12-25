@@ -34,6 +34,7 @@ pub struct RasterTileLayerBuilder {
     cache: CacheType,
     offline_mode: bool,
     attribution: Option<Attribution>,
+    image_cache_bytes: Option<u64>,
 }
 
 enum LoaderType {
@@ -70,6 +71,7 @@ impl RasterTileLayerBuilder {
             cache: CacheType::None,
             offline_mode: false,
             attribution: None,
+            image_cache_bytes: None,
         }
     }
 
@@ -88,6 +90,8 @@ impl RasterTileLayerBuilder {
     pub fn new_osm() -> Self {
         Self {
             loader_type: LoaderType::Rest(Box::new(|index| {
+                #[cfg(target_os = "android")]
+                log::debug!("OSM tile request z={} x={} y={}", index.z, index.x, index.y);
                 format!(
                     "https://tile.openstreetmap.org/{}/{}/{}.png",
                     index.z, index.x, index.y
@@ -97,10 +101,8 @@ impl RasterTileLayerBuilder {
             messenger: None,
             cache: CacheType::None,
             offline_mode: false,
-            attribution: Some(Attribution::new(
-                "© OpenStreetMap contributors".to_string(),
-                Some("https://www.openstreetmap.org/copyright".to_string()),
-            )),
+            attribution: None,
+            image_cache_bytes: None,
         }
     }
 
@@ -131,6 +133,7 @@ impl RasterTileLayerBuilder {
             cache: CacheType::None,
             offline_mode: false,
             attribution: None,
+            image_cache_bytes: None,
         }
     }
 
@@ -389,6 +392,12 @@ impl RasterTileLayerBuilder {
         self
     }
 
+    /// Sets the decoded tile image cache byte budget; `None` means unlimited.
+    pub fn with_image_cache_limit_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.image_cache_bytes = Some(bytes.unwrap_or(u64::MAX));
+        self
+    }
+
     /// Consumes the builder and constructs the raster tile layer.
     ///
     /// Will return an error if the layer is configured incorrectly or if the cache controller
@@ -401,6 +410,7 @@ impl RasterTileLayerBuilder {
             cache,
             offline_mode,
             attribution,
+            image_cache_bytes,
         } = self;
 
         let tile_schema = tile_schema.unwrap_or_else(|| {
@@ -446,6 +456,7 @@ impl RasterTileLayerBuilder {
             tile_schema,
             messenger,
             attribution,
+            image_cache_bytes,
         ))
     }
 }

@@ -1,8 +1,8 @@
 //! Data sources for layers.
 
 mod file_cache;
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 pub use file_cache::{FileCacheController, FileCachePathModifier, remove_parameters_modifier};
-use maybe_sync::{MaybeSend, MaybeSync};
 
 use crate::error::GalileoError;
 
@@ -12,6 +12,8 @@ pub trait PersistentCacheController<Key: ?Sized, Data>: MaybeSend + MaybeSync {
     fn get(&self, key: &Key) -> Option<Data>;
     /// Puts data item from the cache, replacing existing value if any.
     fn insert(&self, key: &Key, data: &Data) -> Result<(), GalileoError>;
+    #[allow(missing_docs)]
+    fn remove(&self, _key: &Key) {}
 }
 
 /// Method that constructs URL address to load a data item using the data key.
@@ -35,6 +37,8 @@ pub(crate) mod dummy {
         fn insert(&self, _key: &Key, _data: &Bytes) -> Result<(), GalileoError> {
             Ok(())
         }
+
+        fn remove(&self, _key: &Key) {}
     }
 }
 

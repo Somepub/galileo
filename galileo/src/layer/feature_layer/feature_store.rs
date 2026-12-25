@@ -1,7 +1,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::maybe_sync::{MaybeSend, MaybeSync};
 use ahash::{HashMap, HashMapExt};
-use maybe_sync::{MaybeSend, MaybeSync};
+
+use short_uuid::ShortUuid;
+use uuid::Uuid;
 
 /// Unique identifier of a feature in a feature layer.
 ///
@@ -24,6 +27,37 @@ impl FeatureId {
     /// Returns application-wise unique `FeatureId`.
     pub fn next() -> Self {
         Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Return inner numeric id (useful for debug / storage).
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Deterministically derive a short-uuid from this `FeatureId` using the default namespace.
+    ///
+    /// This uses UUID v5 (name-based, SHA-1) with the u64 bytes as the name and the
+    /// standard `Uuid::NAMESPACE_OID` namespace. The resulting standard UUID is then
+    /// converted into a short form by `short-uuid` crate. The mapping is deterministic
+    /// and collision-free (the short form encodes the full 128-bit UUID).
+    pub fn uuid(&self) -> ShortUuid {
+        self.uuid_with_namespace(Uuid::NAMESPACE_OID)
+    }
+
+    /// Same as `uuid()` but with a custom namespace `ns`.
+    ///
+    /// Use this if you want per-layer or per-run determinism/obfuscation: pick and persist
+    /// `ns` when creating a layer and call this with that `ns` whenever you need the short id.
+    pub fn uuid_with_namespace(&self, ns: Uuid) -> ShortUuid {
+        // Name bytes - use big-endian to be consistent across platforms
+        let name = self.0.to_be_bytes();
+        let std_uuid = Uuid::new_v5(&ns, &name);
+        ShortUuid::from_uuid(&std_uuid)
+    }
+
+    /// Convenience: string form of `uuid()` (short form).
+    pub fn uuid_string(&self) -> String {
+        self.uuid().to_string()
     }
 }
 
@@ -136,5 +170,14 @@ mod tests {
         assert_eq!(store.get(ids[1]), Some(&1));
         assert_eq!(store.get(ids[3]), Some(&3));
         assert_eq!(store.get(ids[4]), Some(&4));
+    }
+
+    #[test]
+    fn short_uuid_deterministic() {
+        let id = FeatureId(123456789);
+        let a = id.uuid_string();
+        let b = id.uuid_string();
+        assert_eq!(a, b);
+        assert!(!a.is_empty());
     }
 }

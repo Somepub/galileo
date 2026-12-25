@@ -69,7 +69,7 @@ impl TileSchema {
     /// Resolution of the given z-level, if exists.
     pub fn lod_resolution(&self, z: u32) -> Option<f64> {
         let resolution = *self.lods.get(z as usize)?;
-        if resolution.is_finite() && resolution > 0.0 {
+        if resolution.is_finite() && resolution > 0.0 && resolution != f64::MAX {
             Some(resolution)
         } else {
             None
@@ -158,8 +158,10 @@ impl TileSchema {
 
     /// Iterate over tile indices that should be displayed for the given map view.
     pub fn iter_tiles(&self, view: &MapView) -> Option<impl Iterator<Item = WrappingTileIndex>> {
-        let resolution = view.resolution();
+        let dpi = view.dpi_scale_factor().max(1.0) as f64;
+        let resolution = view.resolution() / dpi;
         let bounding_box = view.get_bbox()?;
+
         self.iter_tiles_over_bbox(resolution, bounding_box)
     }
 
@@ -187,6 +189,18 @@ impl TileSchema {
         ))
     }
 
+    // Returns an iterator over the tiles that are visible at the given z-level.
+    pub(crate) fn iter_tiles_at_z(
+        &self,
+        view: &MapView,
+        z: u32,
+    ) -> Option<impl Iterator<Item = WrappingTileIndex>> {
+        let resolution = self.lod_resolution(z)?;
+        let bounding_box = view.get_bbox()?;
+
+        self.iter_tiles_over_bbox(resolution, bounding_box)
+    }
+
     /// Select a level of detail for the given resolution.
     pub(crate) fn select_lod(&self, resolution: f64) -> Option<Lod> {
         if !resolution.is_finite() || self.lods.is_empty() {
@@ -198,10 +212,29 @@ impl TileSchema {
             .lods
             .partition_point(|&resolution| resolution >= adj_resolution);
         let index = index.min(self.lods.len() - 1);
-        Some(Lod {
+
+        // Android very blurry and still is
+        // A quick hack to make it less blurry
+        // Find out wtf is wrong and fix this
+        //#[cfg(target_os = "android")]
+        //let index = (index + 1).min(self.lods.len() - 1);
+
+        let lod = Lod {
             resolution: self.lods[index],
             z_index: index as u32,
-        })
+        };
+
+        #[cfg(target_os = "android")]
+        log::trace!(
+            "TileSchema::select_lod req_res={} adj_res={} -> index={} z={} lod_res={}",
+            resolution,
+            adj_resolution,
+            index,
+            lod.z_index,
+            lod.resolution
+        );
+
+        Some(lod)
     }
 
     fn iter_tiles_over_bbox(
@@ -240,7 +273,10 @@ impl TileSchema {
 
         let world_x_min = self.world_min_x_index(lod.resolution);
         let world_x_max = self.world_max_x_index(lod.resolution);
-        let index_range = world_x_max - world_x_min + 1;
+        let index_range = world_x_max
+            .checked_sub(world_x_min)
+            .and_then(|range| range.checked_add(1))
+            .filter(|range| *range > 0)?;
 
         let actual_x =
             move |display_x: i32| (display_x - world_x_min).rem_euclid(index_range) + world_x_min;

@@ -1,6 +1,7 @@
 use galileo::MapBuilder;
 use galileo::render::text::RustybuzzRasterizer;
 use galileo::render::text::text_service::TextService;
+use galileo_egui::InitBuilder;
 use galileo_maplibre::MaplibreLayer;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,7 +16,7 @@ fn main() {
         .expect("failed to create tokio runtime")
         .block_on(create_map(&style_path));
 
-    galileo_egui::InitBuilder::new(map)
+    InitBuilder::new(map)
         .with_logging(false)
         .init()
         .expect("failed to initialize");

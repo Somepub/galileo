@@ -24,7 +24,6 @@ vector_tiles = ["serde_json", "eframe", "egui"]
 add_remove_features = []
 
 [dependencies]
-bincode = { workspace = true }
 console_error_panic_hook = { workspace = true }
 csv = { workspace = true }
 eframe = { workspace = true, optional = true }
