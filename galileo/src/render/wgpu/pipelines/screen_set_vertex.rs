@@ -27,6 +27,11 @@ impl ScreenSetVertex {
                     shader_location: 1,
                     format: wgpu::VertexFormat::Uint8x4,
                 },
+                wgpu::VertexAttribute {
+                    offset: std::mem::offset_of!(ScreenSetVertex, segment) as wgpu::BufferAddress,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
             ],
         }
     }
