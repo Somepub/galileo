@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 use ahash::HashMap;
 use cfg_if::cfg_if;
 use effects::horizon::HorizonPipeline;
-use galileo_types::cartesian::{Rect, Size, Vector2};
+use galileo_types::cartesian::{CartesianPoint2d, Point2, Rect, Size, Vector2};
 use lyon::tessellation::VertexBuffers;
 use nalgebra::{Point4, Rotation3, Vector3};
 use parking_lot::Mutex;
@@ -1561,6 +1561,12 @@ impl Canvas for WgpuCanvas<'_> {
                     return None;
                 };
 
+                if let (Some(filter), Some(group)) = (&view.screen_group, &locked.group)
+                    && filter != group
+                {
+                    return None;
+                }
+                let offset = locked.segment_offset(view, *offset)?;
                 let projected_anchor = transform
                     * Point4::new(
                         locked.anchor_point[0] as f64 + offset.dx() as f64,
@@ -1898,9 +1904,59 @@ struct WgpuScreenSet {
     state: RenderSetState,
     animation_duration: Duration,
     anchor_point: [f32; 3],
+    group: Option<Arc<str>>,
+    segment: Option<crate::render::render_bundle::screen_set::SegmentPlacement>,
     bbox: Rect<f32>,
     hide_on_overlay: bool,
     data: WgpuScreenSetData,
+}
+
+impl WgpuScreenSet {
+    fn segment_offset(&self, view: &MapView, offset: Vector2<f32>) -> Option<Vector2<f32>> {
+        let Some(segment) = self.segment else {
+            return Some(offset);
+        };
+        let [a, b] = segment.endpoints.map(|[x, y]| {
+            view.map_to_screen(Point2::new(x + offset.dx() as f64, y + offset.dy() as f64))
+        });
+        let (a, b) = (a?, b?);
+        if (a.x() - b.x()).abs() < 2.0 * segment.clearance[0] as f64
+            && (a.y() - b.y()).abs() < 2.0 * segment.clearance[1] as f64
+        {
+            return None;
+        }
+        let x = (a.x() + b.x()) * 0.5;
+        let y = (a.y() + b.y()) * 0.5;
+        let half_w = self.bbox.width() as f64 * 0.5;
+        let half_h = self.bbox.height() as f64 * 0.5;
+        let gap_x = half_w + segment.clearance[0] as f64;
+        let gap_y = half_h + segment.clearance[1] as f64;
+        // Keep the original segment anchor unless a symbol would be obscured.
+        if (a.x() - x).abs() >= gap_x || (a.y() - y).abs() >= gap_y {
+            return Some(offset);
+        }
+        let candidates = [
+            Point2::new(x, a.y().max(b.y()) + gap_y),
+            Point2::new(x, a.y().min(b.y()) - gap_y),
+            Point2::new(a.x().max(b.x()) + gap_x, y),
+            Point2::new(a.x().min(b.x()) - gap_x, y),
+        ];
+        let distance = |p: &Point2| (p.x() - x).hypot(p.y() - y);
+        let center = candidates
+            .into_iter()
+            .filter(|p| {
+                p.x() >= half_w
+                    && p.x() + half_w <= view.size().width()
+                    && p.y() >= half_h
+                    && p.y() + half_h <= view.size().height()
+            })
+            .min_by(|p, q| distance(p).total_cmp(&distance(q)))?;
+        let point = view.screen_to_map(center)?;
+        Some(Vector2::new(
+            (point.x() - self.anchor_point[0] as f64) as f32,
+            (point.y() - self.anchor_point[1] as f64) as f32,
+        ))
+    }
 }
 
 enum WgpuScreenSetData {
@@ -2024,6 +2080,8 @@ impl WgpuPackedBundle {
                 state: RenderSetState::Hidden,
                 animation_duration: bundle_screen_set.animation_duration,
                 anchor_point: bundle_screen_set.anchor_point,
+                group: bundle_screen_set.group.clone(),
+                segment: bundle_screen_set.segment,
                 bbox: bundle_screen_set.bbox,
                 hide_on_overlay: bundle_screen_set.hide_on_overlay,
                 data,

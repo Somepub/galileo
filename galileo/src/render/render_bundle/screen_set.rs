@@ -17,10 +17,20 @@ use lyon::tessellation::{
 };
 use lyon::tessellation::{FillVertexConstructor, StrokeVertexConstructor};
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SegmentPlacement {
+    pub endpoints: [[f64; 2]; 2],
+    pub clearance: [f32; 2],
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ScreenRenderSet {
     pub(crate) animation_duration: Duration,
+    #[serde(skip)]
+    pub(crate) group: Option<Arc<str>>,
     pub(crate) anchor_point: [f32; 3],
+    #[serde(skip)]
+    pub(crate) segment: Option<SegmentPlacement>,
     pub(crate) bbox: Rect<f32>,
     pub(crate) hide_on_overlay: bool,
     pub(crate) data: ScreenSetData,
@@ -54,6 +64,8 @@ impl RenderSetState {
 pub(crate) struct ScreenSetVertex {
     pub(crate) position: [f32; 2],
     pub(crate) color: [u8; 4],
+    #[serde(skip)]
+    pub(crate) segment: [f32; 4],
 }
 
 #[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable, Serialize, Deserialize)]
@@ -73,6 +85,7 @@ impl ScreenSetVertexConstructor {
         ScreenSetVertex {
             position: [pos.x, pos.y],
             color: self.color,
+            segment: [0.0; 4],
         }
     }
 }
@@ -124,6 +137,7 @@ impl ScreenRenderSet {
                         vertices.push(ScreenSetVertex {
                             position: vertex.position,
                             color: vertex.color.to_u8_array(),
+                            segment: [0.0; 4],
                         });
                     }
 
@@ -142,6 +156,8 @@ impl ScreenRenderSet {
                     } else {
                         Duration::from_millis(0)
                     },
+                    group: None,
+                    segment: None,
                     anchor_point: [position.x().as_(), position.y().as_(), position.z().as_()],
                     bbox,
                     hide_on_overlay,
@@ -200,6 +216,8 @@ impl ScreenRenderSet {
 
                 Some(Self {
                     animation_duration: Duration::from_millis(0),
+                    group: None,
+                    segment: None,
                     anchor_point: [position.x().as_(), position.y().as_(), position.z().as_()],
                     bbox,
                     hide_on_overlay: false,
@@ -282,6 +300,8 @@ impl ScreenRenderSet {
 
         Some(Self {
             animation_duration: Duration::from_millis(0),
+            group: None,
+            segment: None,
             anchor_point: [position.x().as_(), position.y().as_(), position.z().as_()],
             bbox: bbox.unwrap_or_default(),
             hide_on_overlay,
@@ -366,6 +386,8 @@ impl ScreenRenderSet {
 
         Some(Self {
             animation_duration: Duration::from_millis(0),
+            group: None,
+            segment: None,
             anchor_point: [position.x().as_(), position.y().as_(), position.z().as_()],
             bbox: bbox.unwrap_or_default(),
             hide_on_overlay,

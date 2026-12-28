@@ -4,10 +4,10 @@ use std::sync::Arc;
 use web_time::Duration;
 
 use galileo_types::Polygon;
-use galileo_types::cartesian::{CartesianPoint3d, Point2, Vector2};
+use galileo_types::cartesian::{CartesianPoint3d, Point2, Point3, Vector2};
 use galileo_types::contour::Contour;
 use num_traits::AsPrimitive;
-use screen_set::ScreenRenderSet;
+use screen_set::{ScreenRenderSet, ScreenSetData};
 use serde::{Deserialize, Serialize};
 
 use super::point_paint::MarkerStyle;
@@ -177,6 +177,78 @@ impl RenderBundle {
         P: CartesianPoint3d<Num = N>,
     {
         if let Some(set) = ScreenRenderSet::new_from_marker(position, style) {
+            self.screen_sets.push(set);
+        }
+    }
+
+    /// Tag the screen graphics submitted by this operation for per-view filtering.
+    pub fn screen_group(&mut self, group: &Arc<str>, draw: impl FnOnce(&mut Self)) {
+        let start = self.screen_sets.len();
+        draw(self);
+        for item in &mut self.screen_sets[start..] {
+            item.group = Some(group.clone());
+        }
+    }
+
+    /// Draw a dashed shaft and arrowhead with a shared screen-space endpoint.
+    pub fn add_segment_arrow(
+        &mut self,
+        endpoints: [[f64; 2]; 2],
+        scale: f32,
+        clearance: f32,
+        fill: [u8; 4],
+    ) {
+        let [a, b] = endpoints;
+        let end = Point3::new(b[0], b[1], 0.0);
+        let Some(mut set) = ScreenRenderSet::new_from_shape(
+            &end,
+            &[(0.0, 0.0), (-17.0, 7.0), (-14.0, 0.0), (-17.0, -7.0)],
+            scale,
+            fill,
+            Some((3.0 * scale, [0, 0, 0, 255])),
+            Vector2::new(-clearance, 0.0),
+            false,
+        ) else {
+            return;
+        };
+        if let ScreenSetData::Vertices(mesh) = &mut set.data {
+            let dx = (b[0] - a[0]) as f32;
+            let dy = (b[1] - a[1]) as f32;
+            // Negative scale identifies head vertices, positive scale identifies the shaft.
+            for vertex in &mut mesh.vertices {
+                vertex.segment = [dx, dy, clearance, -scale];
+            }
+            // The shader stretches this quad between the arrow base and the source.
+            // Its longitudinal coordinate starts at the head so a dash always joins it.
+            let first = mesh.vertices.len() as u32;
+            for position in [[0.0, -2.5], [1.0, -2.5], [1.0, 2.5], [0.0, 2.5]] {
+                mesh.vertices.push(screen_set::ScreenSetVertex {
+                    position,
+                    color: fill,
+                    segment: [dx, dy, clearance, scale],
+                });
+            }
+            mesh.indices
+                .extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+        }
+        self.screen_sets.push(set);
+    }
+
+    /// Center a marker on a segment, reserving horizontal and vertical space
+    /// around its endpoints in screen pixels for each view.
+    pub fn add_segment_marker(
+        &mut self,
+        endpoints: [[f64; 2]; 2],
+        clearance: [f32; 2],
+        style: &MarkerStyle,
+    ) {
+        let [a, b] = endpoints;
+        let center = Point3::new((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, 0.0);
+        if let Some(mut set) = ScreenRenderSet::new_from_marker(&center, style) {
+            set.segment = Some(screen_set::SegmentPlacement {
+                endpoints,
+                clearance,
+            });
             self.screen_sets.push(set);
         }
     }
