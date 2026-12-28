@@ -26,6 +26,7 @@ pub struct MapView {
     size: Size,
     crs: Crs,
     dpi_scale_factor: f32,
+    pub(crate) screen_group: Option<std::sync::Arc<str>>,
 }
 
 impl MapView {
@@ -48,6 +49,7 @@ impl MapView {
             size: Default::default(),
             crs,
             dpi_scale_factor: 1.0,
+            screen_group: None,
         }
     }
 
@@ -70,6 +72,15 @@ impl MapView {
             size: Default::default(),
             crs,
             dpi_scale_factor: 1.0,
+            screen_group: None,
+        }
+    }
+
+    /// Limit grouped screen graphics to a single group. Ungrouped graphics stay visible.
+    pub fn with_screen_group(&self, group: Option<&str>) -> Self {
+        Self {
+            screen_group: group.map(Into::into),
+            ..self.clone()
         }
     }
 
@@ -106,8 +117,7 @@ impl MapView {
             .map(|p: Point2| Point3::new(p.x(), p.y(), 0.0));
         Self {
             projected_position,
-            crs: self.crs.clone(),
-            ..*self
+            ..self.clone()
         }
     }
 
@@ -120,8 +130,7 @@ impl MapView {
     pub fn with_resolution(&self, resolution: f64) -> Self {
         Self {
             resolution: resolution / self.dpi_scale_factor as f64,
-            crs: self.crs.clone(),
-            ..*self
+            ..self.clone()
         }
     }
 
@@ -134,8 +143,7 @@ impl MapView {
     pub fn with_size(&self, new_size: Size) -> Self {
         Self {
             size: new_size,
-            crs: self.crs.clone(),
-            ..*self
+            ..self.clone()
         }
     }
 
@@ -304,8 +312,7 @@ impl MapView {
     pub fn with_rotation_x(&self, rotation_x: f64) -> Self {
         Self {
             rotation_x,
-            crs: self.crs.clone(),
-            ..*self
+            ..self.clone()
         }
     }
 
@@ -313,8 +320,7 @@ impl MapView {
     pub fn with_rotation_z(&self, rotation_z: f64) -> Self {
         Self {
             rotation_z,
-            crs: self.crs.clone(),
-            ..*self
+            ..self.clone()
         }
     }
 
@@ -323,8 +329,7 @@ impl MapView {
         Self {
             rotation_x,
             rotation_z,
-            crs: self.crs.clone(),
-            ..*self
+            ..self.clone()
         }
     }
 
@@ -337,8 +342,7 @@ impl MapView {
     pub fn with_dpi_scale_factor(&self, dpi_scale_factor: f32) -> Self {
         Self {
             dpi_scale_factor,
-            crs: self.crs.clone(),
-            ..*self
+            ..self.clone()
         }
     }
 
@@ -421,14 +425,10 @@ impl MapView {
                 let projected_position = v - Vector3::new(delta.dx(), delta.dy(), 0.0);
                 Self {
                     projected_position: Some(projected_position),
-                    crs: self.crs.clone(),
-                    ..*self
+                    ..self.clone()
                 }
             }
-            None => Self {
-                crs: self.crs.clone(),
-                ..*self
-            },
+            None => Self { ..self.clone() },
         }
     }
 
@@ -447,8 +447,7 @@ impl MapView {
         Self {
             projected_position: new_position,
             resolution,
-            crs: self.crs.clone(),
-            ..*self
+            ..self.clone()
         }
     }
 
@@ -464,8 +463,7 @@ impl MapView {
         Self {
             projected_position: Some(projected_position),
             resolution: self.resolution + (target.resolution - self.resolution) * k,
-            crs: self.crs.clone(),
-            ..*self
+            ..self.clone()
         }
     }
 }

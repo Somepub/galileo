@@ -4,10 +4,10 @@ use std::sync::Arc;
 use web_time::Duration;
 
 use galileo_types::Polygon;
-use galileo_types::cartesian::{CartesianPoint3d, Point2, Vector2};
+use galileo_types::cartesian::{CartesianPoint3d, Point2, Point3, Vector2};
 use galileo_types::contour::Contour;
 use num_traits::AsPrimitive;
-use screen_set::ScreenRenderSet;
+use screen_set::{ScreenRenderSet, ScreenSetData};
 use serde::{Deserialize, Serialize};
 
 use super::point_paint::MarkerStyle;
@@ -181,6 +181,15 @@ impl RenderBundle {
         }
     }
 
+    /// Tag the screen graphics submitted by this operation for per-view filtering.
+    pub fn screen_group(&mut self, group: &Arc<str>, draw: impl FnOnce(&mut Self)) {
+        let start = self.screen_sets.len();
+        draw(self);
+        for item in &mut self.screen_sets[start..] {
+            item.group = Some(group.clone());
+        }
+    }
+
     /// Draw a dashed shaft and arrowhead with a shared screen-space endpoint.
     pub fn add_segment_arrow(
         &mut self,
@@ -190,7 +199,7 @@ impl RenderBundle {
         fill: [u8; 4],
     ) {
         let [a, b] = endpoints;
-        let end = galileo_types::cartesian::Point3::new(b[0], b[1], 0.0);
+        let end = Point3::new(b[0], b[1], 0.0);
         let Some(mut set) = ScreenRenderSet::new_from_shape(
             &end,
             &[(0.0, 0.0), (-17.0, 7.0), (-14.0, 0.0), (-17.0, -7.0)],
@@ -202,7 +211,7 @@ impl RenderBundle {
         ) else {
             return;
         };
-        if let screen_set::ScreenSetData::Vertices(mesh) = &mut set.data {
+        if let ScreenSetData::Vertices(mesh) = &mut set.data {
             let dx = (b[0] - a[0]) as f32;
             let dy = (b[1] - a[1]) as f32;
             // Negative scale identifies head vertices, positive scale identifies the shaft.
@@ -234,8 +243,7 @@ impl RenderBundle {
         style: &MarkerStyle,
     ) {
         let [a, b] = endpoints;
-        let center =
-            galileo_types::cartesian::Point3::new((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, 0.0);
+        let center = Point3::new((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, 0.0);
         if let Some(mut set) = ScreenRenderSet::new_from_marker(&center, style) {
             set.segment = Some(screen_set::SegmentPlacement {
                 endpoints,

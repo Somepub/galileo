@@ -1561,6 +1561,11 @@ impl Canvas for WgpuCanvas<'_> {
                     return None;
                 };
 
+                if let (Some(filter), Some(group)) = (&view.screen_group, &locked.group)
+                    && filter != group
+                {
+                    return None;
+                }
                 let offset = locked.segment_offset(view, *offset)?;
                 let projected_anchor = transform
                     * Point4::new(
@@ -1899,6 +1904,7 @@ struct WgpuScreenSet {
     state: RenderSetState,
     animation_duration: Duration,
     anchor_point: [f32; 3],
+    group: Option<Arc<str>>,
     segment: Option<crate::render::render_bundle::screen_set::SegmentPlacement>,
     bbox: Rect<f32>,
     hide_on_overlay: bool,
@@ -2074,6 +2080,7 @@ impl WgpuPackedBundle {
                 state: RenderSetState::Hidden,
                 animation_duration: bundle_screen_set.animation_duration,
                 anchor_point: bundle_screen_set.anchor_point,
+                group: bundle_screen_set.group.clone(),
                 segment: bundle_screen_set.segment,
                 bbox: bundle_screen_set.bbox,
                 hide_on_overlay: bundle_screen_set.hide_on_overlay,

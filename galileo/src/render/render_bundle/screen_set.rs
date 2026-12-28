@@ -26,6 +26,8 @@ pub(crate) struct SegmentPlacement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ScreenRenderSet {
     pub(crate) animation_duration: Duration,
+    #[serde(skip)]
+    pub(crate) group: Option<Arc<str>>,
     pub(crate) anchor_point: [f32; 3],
     #[serde(skip)]
     pub(crate) segment: Option<SegmentPlacement>,
@@ -154,6 +156,7 @@ impl ScreenRenderSet {
                     } else {
                         Duration::from_millis(0)
                     },
+                    group: None,
                     segment: None,
                     anchor_point: [position.x().as_(), position.y().as_(), position.z().as_()],
                     bbox,
@@ -213,6 +216,7 @@ impl ScreenRenderSet {
 
                 Some(Self {
                     animation_duration: Duration::from_millis(0),
+                    group: None,
                     segment: None,
                     anchor_point: [position.x().as_(), position.y().as_(), position.z().as_()],
                     bbox,
@@ -296,6 +300,7 @@ impl ScreenRenderSet {
 
         Some(Self {
             animation_duration: Duration::from_millis(0),
+            group: None,
             segment: None,
             anchor_point: [position.x().as_(), position.y().as_(), position.z().as_()],
             bbox: bbox.unwrap_or_default(),
@@ -381,6 +386,7 @@ impl ScreenRenderSet {
 
         Some(Self {
             animation_duration: Duration::from_millis(0),
+            group: None,
             segment: None,
             anchor_point: [position.x().as_(), position.y().as_(), position.z().as_()],
             bbox: bbox.unwrap_or_default(),
