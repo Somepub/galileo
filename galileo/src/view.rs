@@ -228,25 +228,22 @@ impl MapView {
 
     /// Returns screen point from translating the map position
     pub fn map_to_screen(&self, map_pos: Point2) -> Option<Point2> {
-        // Get the map to scene transformation matrix
-        let transform = self.map_to_scene_transform()?;
-
-        // Convert 2D map position to homogeneous coordinates (add z=0, w=1)
-        let map_point_homogeneous =
-            nalgebra::Point3::new(map_pos.x(), map_pos.y(), 0.0).to_homogeneous();
-
-        // Transform map coordinates to scene coordinates
-        let scene_point = transform * map_point_homogeneous;
-
-        // Convert from homogeneous coordinates
-        let scene_point = scene_point.unscale(scene_point.w);
-
-        // Convert from scene coordinates [-1, 1] to screen coordinates [0, size]
-        // Scene coordinates have Y going from bottom to top, screen coordinates from top to bottom
-        let screen_x = (scene_point.x + 1.0) * self.size.width() / 2.0;
-        let screen_y = (1.0 - scene_point.y) * self.size.height() / 2.0;
-
-        Some(Point2::new(screen_x, screen_y))
+        let globe = crate::layer::scene_layer::globe::Globe::for_view(self);
+        let point = if globe.active() {
+            let [x, y, z] = globe.project([map_pos.x() as f32, map_pos.y() as f32, 0.0]);
+            nalgebra::Point3::new(x as f64, y as f64, z as f64)
+        } else {
+            nalgebra::Point3::new(map_pos.x(), map_pos.y(), 0.0)
+        };
+        let scene = self.map_to_scene_transform()? * point.to_homogeneous();
+        if scene.w <= 0.0 {
+            return None;
+        }
+        let scene = scene.unscale(scene.w);
+        Some(Point2::new(
+            (scene.x + 1.0) * self.size.width() / 2.0,
+            (1.0 - scene.y) * self.size.height() / 2.0,
+        ))
     }
 
     /// Returns whether the screen position is visible
@@ -351,6 +348,40 @@ impl MapView {
     /// Returns `None` if the point is outside of map (this can be possible, if the map is tilted and the point is
     /// above the horizon, or if the point is outside the projection bounds).
     pub fn screen_to_map(&self, px_position: Point2) -> Option<Point2> {
+        let globe = crate::layer::scene_layer::globe::Globe::for_view(self);
+        let mut point = self.screen_to_flat_map(px_position)?;
+        if !globe.active() {
+            return Some(point);
+        }
+        let step = (self.resolution * 0.5).max(10.0);
+        const LIMIT: f64 = 20_037_508.343;
+        for _ in 0..16 {
+            point = Point2::new(point.x(), point.y().clamp(-LIMIT, LIMIT));
+            let screen = self.map_to_screen(point)?;
+            let dx = px_position.x() - screen.x();
+            let dy = px_position.y() - screen.y();
+            if dx.hypot(dy) < 0.25 {
+                return Some(point);
+            }
+            let sx = self.map_to_screen(Point2::new(point.x() + step, point.y()))?;
+            let sy = self.map_to_screen(Point2::new(point.x(), point.y() + step))?;
+            let a = (sx.x() - screen.x()) / step;
+            let b = (sy.x() - screen.x()) / step;
+            let c = (sx.y() - screen.y()) / step;
+            let d = (sy.y() - screen.y()) / step;
+            let det = a * d - b * c;
+            if !det.is_finite() || det.abs() < 1e-16 {
+                return None;
+            }
+            let limit = self.resolution * 100.0;
+            let x = point.x() + ((d * dx - b * dy) / det).clamp(-limit, limit);
+            let y = point.y() + ((a * dy - c * dx) / det).clamp(-limit, limit);
+            point = Point2::new(x, y);
+        }
+        None
+    }
+
+    fn screen_to_flat_map(&self, px_position: Point2) -> Option<Point2> {
         // todo: this must be calculated with matrices somehow but I'm not bright enough
         // to figure out how to do it...
         let x = px_position.x();

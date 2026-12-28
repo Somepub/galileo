@@ -17,12 +17,15 @@ const INDICES: &[u16] = &[1, 0, 2, 1, 2, 3];
 pub struct WgpuImage {
     pub texture: Arc<WgpuTexture>,
     pub vertex_buffer: wgpu::Buffer,
+    pub mesh_indices: Option<(wgpu::Buffer, u32)>,
 }
 
 pub struct ImagePipeline {
     wgpu_pipeline: RenderPipeline,
     index_buffer: wgpu::Buffer,
     pub wgpu_pipeline_antialias: RenderPipeline,
+    mesh_pipeline: RenderPipeline,
+    mesh_pipeline_antialias: RenderPipeline,
 }
 
 impl ImagePipeline {
@@ -51,6 +54,14 @@ impl ImagePipeline {
         };
 
         let wgpu_pipeline = device.create_render_pipeline(&desc);
+        let mut mesh_desc = desc.clone();
+        if let Some(depth) = &mut mesh_desc.depth_stencil {
+            depth.depth_write_enabled = Some(true);
+            depth.depth_compare = Some(wgpu::CompareFunction::LessEqual);
+        }
+        let mesh_pipeline = device.create_render_pipeline(&mesh_desc);
+        mesh_desc.multisample.count = 4;
+        let mesh_pipeline_antialias = device.create_render_pipeline(&mesh_desc);
         desc.multisample.count = 4;
         let wgpu_pipeline_antialias = device.create_render_pipeline(&desc);
 
@@ -63,6 +74,8 @@ impl ImagePipeline {
         Self {
             wgpu_pipeline,
             wgpu_pipeline_antialias,
+            mesh_pipeline,
+            mesh_pipeline_antialias,
             index_buffer,
         }
     }
@@ -82,7 +95,22 @@ impl ImagePipeline {
         WgpuImage {
             texture,
             vertex_buffer,
+            mesh_indices: None,
         }
+    }
+
+    pub fn create_mesh(&self, device: &Device, texture: Arc<WgpuTexture>, vertices: &[ImageVertex], indices: &[u32]) -> WgpuImage {
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Textured mesh vertices"),
+            usage: wgpu::BufferUsages::VERTEX,
+            contents: bytemuck::cast_slice(vertices),
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Textured mesh indices"),
+            usage: wgpu::BufferUsages::INDEX,
+            contents: bytemuck::cast_slice(indices),
+        });
+        WgpuImage { texture, vertex_buffer, mesh_indices: Some((index_buffer, indices.len() as u32)) }
     }
 
     pub fn render<'a>(
@@ -92,17 +120,24 @@ impl ImagePipeline {
         render_options: RenderOptions,
         bundle_index: u32,
     ) {
-        if render_options.antialias {
-            render_pass.set_pipeline(&self.wgpu_pipeline_antialias);
-        } else {
-            render_pass.set_pipeline(&self.wgpu_pipeline);
-        }
+        let pipeline = match (buffers.mesh_indices.is_some(), render_options.antialias) {
+            (true, true) => &self.mesh_pipeline_antialias,
+            (true, false) => &self.mesh_pipeline,
+            (false, true) => &self.wgpu_pipeline_antialias,
+            (false, false) => &self.wgpu_pipeline,
+        };
+        render_pass.set_pipeline(pipeline);
 
         let bind_group: &BindGroup = &buffers.texture.bind_group;
         render_pass.set_bind_group(1, bind_group, &[]);
         render_pass.set_vertex_buffer(0, buffers.vertex_buffer.slice(..));
-        render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-        render_pass.draw_indexed(0..INDICES.len() as u32, 0, bundle_index..(bundle_index + 1));
+        if let Some((indices, count)) = &buffers.mesh_indices {
+            render_pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            render_pass.draw_indexed(0..*count, 0, bundle_index..(bundle_index + 1));
+        } else {
+            render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            render_pass.draw_indexed(0..INDICES.len() as u32, 0, bundle_index..(bundle_index + 1));
+        }
     }
 }
 
@@ -115,21 +150,21 @@ impl ImageVertex {
                 wgpu::VertexAttribute {
                     offset: 0,
                     shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x2,
+                    format: wgpu::VertexFormat::Float32x3,
                 },
                 wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 2]>() as wgpu::BufferAddress,
+                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
                     shader_location: 1,
                     format: wgpu::VertexFormat::Float32,
                 },
                 wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<[f32; 2]>() + std::mem::size_of::<f32>())
+                    offset: (std::mem::size_of::<[f32; 3]>() + std::mem::size_of::<f32>())
                         as wgpu::BufferAddress,
                     shader_location: 2,
                     format: wgpu::VertexFormat::Float32x2,
                 },
                 wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<[f32; 2]>()
+                    offset: (std::mem::size_of::<[f32; 3]>()
                         + std::mem::size_of::<f32>()
                         + std::mem::size_of::<[f32; 2]>())
                         as wgpu::BufferAddress,

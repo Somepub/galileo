@@ -1989,6 +1989,7 @@ impl WgpuPackedBundle {
             poly_tessellation,
             points,
             images,
+            meshes,
             clip_area,
             image_store,
             ..
@@ -2032,6 +2033,14 @@ impl WgpuPackedBundle {
                     .expect("texture at index must exist")
                     .clone(),
                 &image_info.vertices,
+            );
+            image_buffers.push(image);
+        }
+
+        for mesh in meshes {
+            let image = renderer_targets.pipelines.image_pipeline().create_mesh(
+                &renderer.device, textures.get(mesh.store_index).expect("mesh texture must exist").clone(),
+                &mesh.vertices, &mesh.indices,
             );
             image_buffers.push(image);
         }
@@ -2121,7 +2130,7 @@ impl WgpuPackedBundle {
         bytes = bytes.saturating_add(
             self.image_buffers
                 .iter()
-                .map(|image| image.vertex_buffer.size())
+                .map(|image| image.vertex_buffer.size() + image.mesh_indices.as_ref().map_or(0, |(buffer, _)| buffer.size()))
                 .sum::<u64>(),
         );
         for screen_set in &self.screen_sets {

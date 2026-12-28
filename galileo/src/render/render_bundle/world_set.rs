@@ -29,10 +29,18 @@ pub(crate) struct WorldRenderSet {
     pub poly_tessellation: VertexBuffers<PolyVertex, u32>,
     pub points: Vec<PointInstance>,
     pub images: Vec<ImageInfo>,
+    pub meshes: Vec<ImageMeshInfo>,
     pub clip_area: Option<VertexBuffers<PolyVertex, u32>>,
     pub image_store: Vec<Arc<DecodedImage>>,
     pub buffer_size: usize,
     dpi_scale_factor: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ImageMeshInfo {
+    pub(crate) store_index: usize,
+    pub(crate) vertices: Vec<ImageVertex>,
+    pub(crate) indices: Vec<u32>,
 }
 
 #[repr(C)]
@@ -72,6 +80,7 @@ impl WorldRenderSet {
             poly_tessellation: VertexBuffers::new(),
             points: Vec::new(),
             images: Vec::new(),
+            meshes: Vec::new(),
             clip_area: None,
             image_store: Vec::new(),
             buffer_size: 0,
@@ -127,25 +136,25 @@ impl WorldRenderSet {
         let index = self.add_image_to_store(image);
         let vertices = [
             ImageVertex {
-                position: [vertices[0].x() as f32, vertices[0].y() as f32],
+                position: [vertices[0].x() as f32, vertices[0].y() as f32, 0.0],
                 opacity,
                 tex_coords: [0.0, 1.0],
                 offset: [0.0, 0.0],
             },
             ImageVertex {
-                position: [vertices[1].x() as f32, vertices[1].y() as f32],
+                position: [vertices[1].x() as f32, vertices[1].y() as f32, 0.0],
                 opacity,
                 tex_coords: [0.0, 0.0],
                 offset: [0.0, 0.0],
             },
             ImageVertex {
-                position: [vertices[3].x() as f32, vertices[3].y() as f32],
+                position: [vertices[3].x() as f32, vertices[3].y() as f32, 0.0],
                 opacity,
                 tex_coords: [1.0, 1.0],
                 offset: [0.0, 0.0],
             },
             ImageVertex {
-                position: [vertices[2].x() as f32, vertices[2].y() as f32],
+                position: [vertices[2].x() as f32, vertices[2].y() as f32, 0.0],
                 opacity,
                 tex_coords: [1.0, 0.0],
                 offset: [0.0, 0.0],
@@ -162,6 +171,12 @@ impl WorldRenderSet {
             vertices,
         });
         index
+    }
+
+    pub(crate) fn add_image_mesh(&mut self, image: Arc<DecodedImage>, vertices: Vec<ImageVertex>, indices: Vec<u32>) {
+        let store_index = self.add_image_to_store(image);
+        self.buffer_size += vertices.len() * size_of::<ImageVertex>() + indices.len() * size_of::<u32>();
+        self.meshes.push(ImageMeshInfo { store_index, vertices, indices });
     }
 
     fn add_image_to_store(&mut self, image: Arc<DecodedImage>) -> usize {
@@ -916,9 +931,14 @@ pub(crate) struct PointInstance {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable, Serialize, Deserialize)]
-pub(crate) struct ImageVertex {
-    pub position: [f32; 2],
+/// Vertex of a textured mesh in projected map coordinates.
+pub struct ImageVertex {
+    /// Projected x, y and elevation in map units.
+    pub position: [f32; 3],
+    /// Vertex opacity from zero to one.
     pub opacity: f32,
+    /// Texture coordinates, with the origin at the top left.
     pub tex_coords: [f32; 2],
+    /// Screen-space offset in pixels.
     pub offset: [f32; 2],
 }

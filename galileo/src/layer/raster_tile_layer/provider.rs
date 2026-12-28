@@ -669,6 +669,10 @@ impl RasterTileProvider {
         }
     }
 
+    pub(crate) fn image(&self, index: WrappingTileIndex) -> Option<Arc<DecodedImage>> {
+        self.tile_images.lock().get(&TileIndex::from(index))
+    }
+
     pub(crate) fn pack_tiles(&self, indices: &[WrappingTileIndex], canvas: &dyn Canvas) -> bool {
         let mut packed_this_frame = 0;
 

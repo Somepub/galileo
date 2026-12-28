@@ -11,7 +11,7 @@ struct ViewUniform {
 var<uniform> transform: ViewUniform;
 
 struct VertexInput {
-    @location(0) position: vec2<f32>,
+    @location(0) position: vec3<f32>,
     @location(1) opacity: f32,
     @location(2) tex_coord: vec2<f32>,
     @location(3) offset: vec2<f32>,
@@ -32,7 +32,7 @@ fn vs_main(
     var out: VertexOutput;
     out.tex_coord = model.tex_coord;
 
-    var point_position = transform.view_proj * vec4<f32>(model.position + model.bundle_offset.xy, model.bundle_offset.z, 1.0);
+    var point_position = transform.view_proj * vec4<f32>(model.position + model.bundle_offset, 1.0);
     var vertex_delta = vec4<f32>(model.offset * transform.inv_screen_size * point_position[3] * 2.0, 0.0, 0.0);
 
     out.clip_position = point_position + vertex_delta;

@@ -92,6 +92,7 @@ impl ScreenSetImagePipeline {
         WgpuImage {
             texture,
             vertex_buffer,
+            mesh_indices: None,
         }
     }
 

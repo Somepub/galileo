@@ -483,8 +483,10 @@ mod tests {
             .unwrap();
         let provider = layer.tile_provider.clone();
         let style = layer.style_id;
-        let indices = [TileIndex::new(0, 0, 1), TileIndex::new(1, 0, 1)];
-        for index in indices {
+        let indices: Vec<_> = (0..=super::MAX_TILE_PACKS_PER_FRAME)
+            .map(|x| TileIndex::new(x as i32, 0, 4))
+            .collect();
+        for &index in &indices {
             let mut store = provider.tiles.write();
             let cell = store.start_loading_tile(index, style);
             store.store_tile(
@@ -499,9 +501,9 @@ mod tests {
             count: Cell::new(0),
         };
         provider.pack_tiles(&indices, style, &canvas);
-        assert_eq!(canvas.count.get(), 1);
+        assert_eq!(canvas.count.get(), super::MAX_TILE_PACKS_PER_FRAME);
         provider.pack_tiles(&indices, style, &canvas);
-        assert_eq!(canvas.count.get(), 2);
+        assert_eq!(canvas.count.get(), indices.len());
         assert!(
             indices
                 .iter()
