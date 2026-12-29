@@ -78,11 +78,35 @@ pub struct RasterTileLayer {
     messenger: Option<Arc<dyn Messenger>>,
     attribution: Option<Attribution>,
     globe_cache: parking_lot::Mutex<Option<GlobeTileCache>>,
+    terrain_texture_only: bool,
 }
 
 struct GlobeTileCache {
     projection: Globe,
     tiles: std::collections::HashMap<WrappingTileIndex, (Arc<DecodedImage>, Arc<dyn PackedBundle>)>,
+}
+
+/// A reusable source for the raster tiles of a layer.
+#[derive(Clone)]
+pub struct RasterTileSource {
+    loader: Arc<dyn RasterTileLoader>,
+    container: Arc<TilesContainer<(), RasterTileProvider>>,
+    schema: TileSchema,
+}
+
+impl RasterTileSource {
+    /// Returns the tile schema used by this source.
+    pub fn schema(&self) -> &TileSchema {
+        &self.schema
+    }
+
+    /// Loads a tile, reusing the layer's decoded image when available.
+    pub async fn load(&self, index: TileIndex) -> Result<Arc<DecodedImage>, GalileoError> {
+        if let Some(image) = self.container.tile_provider.image(index.into_wrapping()) {
+            return Ok(image);
+        }
+        self.loader.load(index).await.map(Arc::new)
+    }
 }
 
 impl std::fmt::Debug for RasterTileLayer {
@@ -110,6 +134,7 @@ impl RasterTileLayer {
             messenger,
             attribution: None,
             globe_cache: Default::default(),
+            terrain_texture_only: false,
         }
     }
 
@@ -130,6 +155,7 @@ impl RasterTileLayer {
             messenger: messenger.map(|m| m.into()),
             attribution,
             globe_cache: Default::default(),
+            terrain_texture_only: false,
         }
     }
 
@@ -501,6 +527,20 @@ impl RasterTileLayer {
         }
     }
 
+    /// Returns a reusable source for the layer's raster tiles.
+    pub fn tile_source(&self) -> RasterTileSource {
+        RasterTileSource {
+            loader: self.tile_loader.clone(),
+            container: self.tile_container.clone(),
+            schema: self.tile_schema.clone(),
+        }
+    }
+
+    /// Lets a terrain scene draw this layer's imagery as a texture in 3D.
+    pub fn set_terrain_texture_only(&mut self, enabled: bool) {
+        self.terrain_texture_only = enabled;
+    }
+
     /// Returns tile schema of the layer.
     pub fn tile_schema(&self) -> &TileSchema {
         &self.tile_schema
@@ -515,6 +555,37 @@ impl RasterTileLayer {
 }
 
 impl Layer for RasterTileLayer {
+    fn render_with_terrain(
+        &self,
+        view: &MapView,
+        canvas: &mut dyn Canvas,
+        surface: Option<&Arc<crate::layer::scene_layer::TerrainSurface>>,
+    ) {
+        let Some(surface) = surface.filter(|_| self.terrain_texture_only) else {
+            self.render(view, canvas);
+            return;
+        };
+        let uncovered: Vec<_> = self
+            .visible_tile_indices(view)
+            .into_iter()
+            .filter(|index| {
+                self.tile_schema
+                    .tile_bbox(*index)
+                    .is_none_or(|bounds| !surface.covers_bounds(bounds))
+            })
+            .collect();
+        if !uncovered.is_empty() {
+            let pending = self
+                .tile_container
+                .tile_provider
+                .pack_tiles(&uncovered, canvas);
+            self.draw_tiles_by_indices(&uncovered, canvas);
+            if pending {
+                self.request_redraw();
+            }
+        }
+    }
+
     fn render(&self, view: &MapView, canvas: &mut dyn Canvas) {
         let exact_indices = self.visible_tile_indices(view);
 

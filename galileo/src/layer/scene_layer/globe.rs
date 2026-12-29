@@ -1,4 +1,4 @@
-use crate::view::MapView;
+use crate::view::{MapDimension, MapView};
 use galileo_types::cartesian::CartesianPoint3d;
 use galileo_types::geo::Crs;
 
@@ -13,6 +13,9 @@ pub(crate) struct Globe {
 
 impl Globe {
     pub(crate) fn for_view(view: &MapView) -> Self {
+        if view.dimension() == MapDimension::TwoD {
+            return Self::default();
+        }
         let Some(center) = view.projected_position() else {
             return Self::default();
         };
@@ -97,6 +100,24 @@ mod tests {
         let recovered = view.screen_to_map(screen).unwrap();
         assert!((recovered.x() - position.x()).abs() < 15_000.0);
         assert!((recovered.y() - position.y()).abs() < 15_000.0);
+    }
+
+    #[test]
+    fn dimension_controls_globe_and_tilt() {
+        use crate::{MapDimension, MapView};
+        use galileo_types::cartesian::{Point2, Size};
+        let view = MapView::new_projected(&Point2::new(0.0, 0.0), 19_000.0)
+            .with_size(Size::new(1000.0, 800.0))
+            .with_rotation_x(0.5);
+        let flat = view.with_dimension(MapDimension::TwoD);
+        assert!(!Globe::for_view(&flat).active());
+        assert_eq!(flat.with_rotation_x(0.5).rotation_x(), 0.0);
+        let globe = flat
+            .with_dimension(MapDimension::ThreeD)
+            .with_rotation_x(0.5);
+        assert!(Globe::for_view(&globe).active());
+        assert_eq!(globe.rotation_x(), 0.5);
+        assert!(Globe::for_view(&globe.with_dimension(MapDimension::Auto)).active());
     }
 
     #[test]

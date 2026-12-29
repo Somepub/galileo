@@ -18,6 +18,7 @@ pub use vector_tile::VectorTile;
 use crate::expr::{ColorExpr, EmptyExprFeature, ExprView};
 use crate::layer::Layer;
 use crate::layer::attribution::Attribution;
+use crate::layer::scene_layer::TerrainSurface;
 use crate::layer::vector_tile_layer::style::VectorTileStyle;
 use crate::layer::vector_tile_layer::tile_provider::{VectorTileProvider, VtStyleId};
 use crate::messenger::Messenger;
@@ -28,6 +29,7 @@ use crate::view::MapView;
 
 mod builder;
 pub mod style;
+mod terrain;
 pub mod tile_provider;
 mod vector_tile;
 pub use builder::VectorTileLayerBuilder;
@@ -47,6 +49,7 @@ pub struct VectorTileLayer {
     style_id: VtStyleId,
     displayed_tiles: TilesContainer<VtStyleId, VectorTileProvider>,
     prev_background: Mutex<Option<PreviousBackground>>,
+    terrain_cache: Mutex<terrain::TerrainCache>,
     attribution: Option<Attribution>,
 }
 
@@ -138,6 +141,20 @@ impl Layer for VectorTileLayer {
         }
     }
 
+    fn render_with_terrain(
+        &self,
+        view: &MapView,
+        canvas: &mut dyn Canvas,
+        surface: Option<&Arc<TerrainSurface>>,
+    ) {
+        if let Some(surface) = surface {
+            self.render_terrain(view, canvas, surface);
+        } else {
+            self.terrain_cache.lock().clear();
+            self.render(view, canvas);
+        }
+    }
+
     fn prepare(&self, view: &MapView) {
         let exact_indices = self.visible_tile_indices(view);
         if exact_indices.is_empty() {
@@ -152,7 +169,16 @@ impl Layer for VectorTileLayer {
                 indices.push(index);
             }
         }
-        if self.exact_tiles_missing(&exact_indices) {
+        let missing = if self.terrain_cache.lock().has_surface() {
+            exact_indices.iter().any(|index| {
+                self.tile_provider
+                    .get_source(TileIndex::from(*index), self.style_id)
+                    .is_none()
+            })
+        } else {
+            self.exact_tiles_missing(&exact_indices)
+        };
+        if missing {
             for index in self.fallback_tile_indices(view, exact_indices[0].z) {
                 let index = TileIndex::from(index);
                 if seen.insert(index) {
@@ -168,6 +194,7 @@ impl Layer for VectorTileLayer {
     }
 
     fn reset_renderer_cache(&mut self) {
+        self.terrain_cache.lock().clear();
         self.displayed_tiles.reset_renderer_cache();
         self.tile_provider.reset_renderer_cache();
     }
@@ -211,6 +238,7 @@ impl VectorTileLayer {
             style_id,
             displayed_tiles: TilesContainer::new(tile_schema, tile_provider),
             prev_background: Default::default(),
+            terrain_cache: Default::default(),
             attribution,
         }
     }
@@ -278,6 +306,7 @@ impl VectorTileLayer {
 
     /// Change style of the layer and redraw it.
     pub fn update_style(&mut self, style: VectorTileStyle) {
+        self.terrain_cache.lock().clear();
         let new_style_id = self.tile_provider.add_style(style);
         if let Some(curr_style) = self.tile_provider.get_style(self.style_id) {
             *self.prev_background.lock() = Some(PreviousBackground {
@@ -434,6 +463,7 @@ mod tests {
             style_id,
             displayed_tiles: TilesContainer::new(tile_schema, provider),
             prev_background: Default::default(),
+            terrain_cache: Default::default(),
             attribution: None,
         }
     }

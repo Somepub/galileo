@@ -17,6 +17,7 @@ use crate::render::point_paint::PointPaint;
 use crate::render::render_bundle::world_set::WorldRenderSet;
 use crate::render::{ImagePaint, LinePaint, PolygonPaint};
 
+mod drape;
 pub(crate) mod screen_set;
 pub(crate) mod world_set;
 
@@ -41,13 +42,30 @@ impl RenderBundle {
 
     /// Adds an indexed textured mesh in projected map coordinates.
     /// Meshes use depth testing against other meshes in the same draw batch.
-    pub fn add_image_mesh(&mut self, image: Arc<DecodedImage>, vertices: Vec<ImageVertex>, indices: Vec<u32>) -> Result<(), crate::error::GalileoError> {
-        if vertices.is_empty() || indices.is_empty() || indices.len() % 3 != 0
-            || indices.iter().any(|&index| index as usize >= vertices.len())
-            || vertices.iter().any(|v| !v.position.iter().chain(v.tex_coords.iter())
-                .chain(v.offset.iter()).chain(std::iter::once(&v.opacity)).all(|n| n.is_finite()))
+    pub fn add_image_mesh(
+        &mut self,
+        image: Arc<DecodedImage>,
+        vertices: Vec<ImageVertex>,
+        indices: Vec<u32>,
+    ) -> Result<(), crate::error::GalileoError> {
+        if vertices.is_empty()
+            || indices.is_empty()
+            || !indices.len().is_multiple_of(3)
+            || indices
+                .iter()
+                .any(|&index| index as usize >= vertices.len())
+            || vertices.iter().any(|v| {
+                !v.position
+                    .iter()
+                    .chain(v.tex_coords.iter())
+                    .chain(v.offset.iter())
+                    .chain(std::iter::once(&v.opacity))
+                    .all(|n| n.is_finite())
+            })
         {
-            return Err(crate::error::GalileoError::Generic("invalid textured mesh".into()));
+            return Err(crate::error::GalileoError::Generic(
+                "invalid textured mesh".into(),
+            ));
         }
         self.world_set.add_image_mesh(image, vertices, indices);
         Ok(())
@@ -243,6 +261,7 @@ impl RenderBundle {
                     position,
                     color: fill,
                     segment: [dx, dy, clearance, scale],
+                    segment_height: 0.0,
                 });
             }
             mesh.indices

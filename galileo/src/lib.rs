@@ -138,4 +138,4 @@ pub use layer::feature_layer::symbol;
 pub use map::{LayerCollection, Map, MapBuilder, MapReadGuard, MapWriteGuard, SharedMap};
 pub use messenger::{DummyMessenger, Messenger};
 pub use tile_schema::TileSchema;
-pub use view::MapView;
+pub use view::{MapDimension, MapView};

@@ -66,6 +66,8 @@ pub(crate) struct ScreenSetVertex {
     pub(crate) color: [u8; 4],
     #[serde(skip)]
     pub(crate) segment: [f32; 4],
+    #[serde(skip)]
+    pub(crate) segment_height: f32,
 }
 
 #[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable, Serialize, Deserialize)]
@@ -86,6 +88,7 @@ impl ScreenSetVertexConstructor {
             position: [pos.x, pos.y],
             color: self.color,
             segment: [0.0; 4],
+            segment_height: 0.0,
         }
     }
 }
@@ -138,6 +141,7 @@ impl ScreenRenderSet {
                             position: vertex.position,
                             color: vertex.color.to_u8_array(),
                             segment: [0.0; 4],
+                            segment_height: 0.0,
                         });
                     }
 

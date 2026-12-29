@@ -26,7 +26,7 @@ impl SceneModel {
     ) -> Result<Self, GalileoError> {
         if vertices.is_empty()
             || indices.is_empty()
-            || indices.len() % 3 != 0
+            || !indices.len().is_multiple_of(3)
             || vertices
                 .iter()
                 .flatten()

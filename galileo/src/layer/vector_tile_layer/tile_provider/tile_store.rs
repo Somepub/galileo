@@ -28,7 +28,10 @@ pub enum MvtTileState {
 pub enum PreparedTileState {
     Loading,
     Loaded(Arc<RenderBundle>),
-    Packed(Arc<dyn PackedBundle>),
+    Packed {
+        packed: Arc<dyn PackedBundle>,
+        source: Arc<RenderBundle>,
+    },
     Error {
         retry_at: Option<Instant>,
         retry_count: u8,
@@ -40,7 +43,7 @@ impl Debug for PreparedTileState {
         match self {
             PreparedTileState::Loading => write!(f, "PreparedTileState::Loading"),
             PreparedTileState::Loaded(_) => write!(f, "PreparedTileState::Loaded"),
-            PreparedTileState::Packed(_) => write!(f, "PreparedTileState::Packed"),
+            PreparedTileState::Packed { .. } => write!(f, "PreparedTileState::Packed"),
             PreparedTileState::Error {
                 retry_at,
                 retry_count,
@@ -93,7 +96,10 @@ impl Weighter<(TileIndex, VtStyleId), TileStoreEntry> for TileWeighter {
     fn weight(&self, _key: &(TileIndex, VtStyleId), val: &TileStoreEntry) -> u64 {
         match &val.prepared_tile {
             PreparedTileState::Loaded(v) => v.world_set.approx_buffer_size() as u64,
-            PreparedTileState::Packed(v) => v.memory_size_bytes().max(1),
+            PreparedTileState::Packed { packed, source } => packed
+                .memory_size_bytes()
+                .saturating_add(source.world_set.approx_buffer_size() as u64)
+                .max(1),
             _ => AVG_TILE_SIZE as u64,
         }
     }
@@ -236,12 +242,25 @@ impl TileStore {
             .get(&(index, style_id))
             .or_else(|| self.processed.get(&(index, style_id)))
             .and_then(|entry| {
-                if let PreparedTileState::Packed(tile) = &entry.prepared_tile {
-                    Some(tile.clone())
+                if let PreparedTileState::Packed { packed, .. } = &entry.prepared_tile {
+                    Some(packed.clone())
                 } else {
                     None
                 }
             })
+    }
+
+    pub fn get_source(&self, index: TileIndex, style_id: VtStyleId) -> Option<Arc<RenderBundle>> {
+        let entry = self
+            .visible
+            .get(&(index, style_id))
+            .or_else(|| self.processed.get(&(index, style_id)))?;
+        match &entry.prepared_tile {
+            PreparedTileState::Loaded(source) | PreparedTileState::Packed { source, .. } => {
+                Some(source.clone())
+            }
+            _ => None,
+        }
     }
 
     pub fn get_mvt_tile(&self, index: TileIndex) -> Option<Arc<MvtTile>> {
@@ -295,9 +314,9 @@ impl TileStore {
                     abort.abort();
                 }
                 match entry.prepared_tile {
-                    PreparedTileState::Packed(_) | PreparedTileState::Error { .. } => {
-                        self.insert_entry(key.0, key.1, entry)
-                    }
+                    PreparedTileState::Loaded(_)
+                    | PreparedTileState::Packed { .. }
+                    | PreparedTileState::Error { .. } => self.insert_entry(key.0, key.1, entry),
                     _ => {
                         drop(entry);
                         self.on_bundle_evicted(key.0);
@@ -384,7 +403,10 @@ mod tests {
     }
 
     fn tile_with_size(size: u64) -> PreparedTileState {
-        PreparedTileState::Packed(Arc::new(SizedBundle(size)))
+        PreparedTileState::Packed {
+            packed: Arc::new(SizedBundle(size)),
+            source: Arc::new(RenderBundle::default()),
+        }
     }
 
     #[test]

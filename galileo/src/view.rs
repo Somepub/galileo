@@ -1,9 +1,24 @@
+use std::sync::Arc;
+
+use crate::layer::scene_layer::TerrainSurface;
 use galileo_types::cartesian::{
     CartesianPoint2d, CartesianPoint3d, Point2, Point3, Rect, Size, Vector2, Vector3,
 };
 use galileo_types::geo::impls::GeoPoint2d;
 use galileo_types::geo::{Crs, GeoPoint};
 use nalgebra::{Matrix4, OMatrix, Perspective3, Rotation3, Scale3, Translation3, U4};
+
+/// Controls the map projection and camera mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MapDimension {
+    /// Switch between the flat map and globe with zoom.
+    #[default]
+    Auto,
+    /// Keep the map flat.
+    TwoD,
+    /// Use the globe at world scale and allow a tilted camera.
+    ThreeD,
+}
 
 /// Map view specifies the area of the map that should be drawn. In other words, it sets the position of "camera" that
 /// looks at the map.
@@ -26,7 +41,9 @@ pub struct MapView {
     size: Size,
     crs: Crs,
     dpi_scale_factor: f32,
+    dimension: MapDimension,
     pub(crate) screen_group: Option<std::sync::Arc<str>>,
+    terrain_surface: Option<Arc<TerrainSurface>>,
 }
 
 impl MapView {
@@ -49,7 +66,9 @@ impl MapView {
             size: Default::default(),
             crs,
             dpi_scale_factor: 1.0,
+            dimension: MapDimension::Auto,
             screen_group: None,
+            terrain_surface: None,
         }
     }
 
@@ -72,7 +91,27 @@ impl MapView {
             size: Default::default(),
             crs,
             dpi_scale_factor: 1.0,
+            dimension: MapDimension::Auto,
             screen_group: None,
+            terrain_surface: None,
+        }
+    }
+
+    /// Returns the selected map dimension.
+    pub fn dimension(&self) -> MapDimension {
+        self.dimension
+    }
+
+    /// Returns a view using the selected map dimension.
+    pub fn with_dimension(&self, dimension: MapDimension) -> Self {
+        Self {
+            dimension,
+            rotation_x: if dimension == MapDimension::TwoD {
+                0.0
+            } else {
+                self.rotation_x
+            },
+            ..self.clone()
         }
     }
 
@@ -106,6 +145,45 @@ impl MapView {
     /// projection.
     pub fn projected_position(&self) -> Option<Point3<f64>> {
         self.projected_position
+    }
+
+    /// Sets the camera target elevation in projected map units.
+    pub fn with_center_elevation(&self, elevation: f64) -> Self {
+        let projected_position = self.projected_position.and_then(|p| {
+            elevation
+                .is_finite()
+                .then(|| Point3::new(p.x(), p.y(), elevation))
+        });
+        Self {
+            projected_position,
+            ..self.clone()
+        }
+    }
+
+    /// Intersects the screen ray with a constant elevation plane in a local 3D view.
+    pub fn screen_to_map_at_elevation(&self, screen: Point2, elevation: f64) -> Option<Point2> {
+        if self.size.is_zero() || !elevation.is_finite() {
+            return None;
+        }
+        let inverse = self.map_to_scene_transform()?.try_inverse()?;
+        let x = screen.x() * 2.0 / self.size.width() - 1.0;
+        let y = 1.0 - screen.y() * 2.0 / self.size.height();
+        let unproject = |z| {
+            let p = inverse * nalgebra::Vector4::new(x, y, z, 1.0);
+            (p.w.abs() > 1e-12).then(|| nalgebra::Point3::new(p.x / p.w, p.y / p.w, p.z / p.w))
+        };
+        let near = unproject(-0.5)?;
+        let far = unproject(0.0)?;
+        let dz = far.z - near.z;
+        if dz.abs() < 1e-12 {
+            return None;
+        }
+        let t = (elevation - near.z) / dz;
+        if t < 0.0 {
+            return None;
+        }
+        let p = near + (far - near) * t;
+        (p.x.is_finite() && p.y.is_finite()).then(|| Point2::new(p.x, p.y))
     }
 
     /// Creates a new view same as the current one but with the given position.
@@ -226,14 +304,39 @@ impl MapView {
         Some(scale * self.map_to_screen_center_transform()?)
     }
 
-    /// Returns screen point from translating the map position
+    /// Returns a snapshot that projects map coordinates onto the supplied terrain.
+    pub fn with_terrain_surface(&self, surface: Option<Arc<TerrainSurface>>) -> Self {
+        Self {
+            terrain_surface: surface,
+            ..self.clone()
+        }
+    }
+
+    /// Returns the screen point for a map position.
     pub fn map_to_screen(&self, map_pos: Point2) -> Option<Point2> {
+        let height = if self.dimension == MapDimension::ThreeD {
+            self.terrain_surface
+                .as_ref()
+                .and_then(|surface| surface.elevation_at(map_pos.x(), map_pos.y()))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        self.map_to_screen_at_elevation(map_pos, f64::from(height))
+    }
+
+    /// Projects a map position at an elevation in projected map units.
+    pub fn map_to_screen_at_elevation(&self, map_pos: Point2, elevation: f64) -> Option<Point2> {
+        if !elevation.is_finite() {
+            return None;
+        }
         let globe = crate::layer::scene_layer::globe::Globe::for_view(self);
         let point = if globe.active() {
-            let [x, y, z] = globe.project([map_pos.x() as f32, map_pos.y() as f32, 0.0]);
+            let [x, y, z] =
+                globe.project([map_pos.x() as f32, map_pos.y() as f32, elevation as f32]);
             nalgebra::Point3::new(x as f64, y as f64, z as f64)
         } else {
-            nalgebra::Point3::new(map_pos.x(), map_pos.y(), 0.0)
+            nalgebra::Point3::new(map_pos.x(), map_pos.y(), elevation)
         };
         let scene = self.map_to_scene_transform()? * point.to_homogeneous();
         if scene.w <= 0.0 {
@@ -308,7 +411,11 @@ impl MapView {
     /// Creates a new view, same as the current one, but with the given rotation x.
     pub fn with_rotation_x(&self, rotation_x: f64) -> Self {
         Self {
-            rotation_x,
+            rotation_x: if self.dimension == MapDimension::TwoD {
+                0.0
+            } else {
+                rotation_x
+            },
             ..self.clone()
         }
     }
@@ -324,7 +431,11 @@ impl MapView {
     /// Creates a new view, same as the current one, but with the given rotation values.
     pub fn with_rotation(&self, rotation_x: f64, rotation_z: f64) -> Self {
         Self {
-            rotation_x,
+            rotation_x: if self.dimension == MapDimension::TwoD {
+                0.0
+            } else {
+                rotation_x
+            },
             rotation_z,
             ..self.clone()
         }
@@ -348,6 +459,42 @@ impl MapView {
     /// Returns `None` if the point is outside of map (this can be possible, if the map is tilted and the point is
     /// above the horizon, or if the point is outside the projection bounds).
     pub fn screen_to_map(&self, px_position: Point2) -> Option<Point2> {
+        if self.dimension == MapDimension::ThreeD
+            && let Some(surface) = &self.terrain_surface
+        {
+            return self.screen_to_map_on_terrain(px_position, surface);
+        }
+        self.screen_to_plane(px_position)
+    }
+
+    /// Intersects a screen ray with the supplied terrain, falling back to the map plane.
+    pub fn screen_to_map_on_terrain(
+        &self,
+        screen: Point2,
+        surface: &TerrainSurface,
+    ) -> Option<Point2> {
+        let plane = self.screen_to_plane(screen);
+        if self.dimension != MapDimension::ThreeD
+            || crate::layer::scene_layer::globe::Globe::for_view(self).active()
+        {
+            return plane;
+        }
+        let Some((min, max)) = surface.height_range() else {
+            return plane;
+        };
+        let (min, max) = (f64::from(min), f64::from(max));
+        let Some((top, bottom)) = self
+            .screen_to_map_at_elevation(screen, max)
+            .zip(self.screen_to_map_at_elevation(screen, min))
+        else {
+            return plane;
+        };
+        surface
+            .intersect_segment([top.x(), top.y(), max], [bottom.x(), bottom.y(), min])
+            .or(plane)
+    }
+
+    fn screen_to_plane(&self, px_position: Point2) -> Option<Point2> {
         let globe = crate::layer::scene_layer::globe::Globe::for_view(self);
         let mut point = self.screen_to_flat_map(px_position)?;
         if !globe.active() {
@@ -357,14 +504,16 @@ impl MapView {
         const LIMIT: f64 = 20_037_508.343;
         for _ in 0..16 {
             point = Point2::new(point.x(), point.y().clamp(-LIMIT, LIMIT));
-            let screen = self.map_to_screen(point)?;
+            let screen = self.map_to_screen_at_elevation(point, 0.0)?;
             let dx = px_position.x() - screen.x();
             let dy = px_position.y() - screen.y();
             if dx.hypot(dy) < 0.25 {
                 return Some(point);
             }
-            let sx = self.map_to_screen(Point2::new(point.x() + step, point.y()))?;
-            let sy = self.map_to_screen(Point2::new(point.x(), point.y() + step))?;
+            let sx =
+                self.map_to_screen_at_elevation(Point2::new(point.x() + step, point.y()), 0.0)?;
+            let sy =
+                self.map_to_screen_at_elevation(Point2::new(point.x(), point.y() + step), 0.0)?;
             let a = (sx.x() - screen.x()) / step;
             let b = (sy.x() - screen.x()) / step;
             let c = (sx.y() - screen.y()) / step;
@@ -493,6 +642,8 @@ impl MapView {
         let projected_position = source_position + (target_position - source_position) * k;
         Self {
             projected_position: Some(projected_position),
+            dimension: target.dimension,
+            rotation_x: self.rotation_x + (target.rotation_x - self.rotation_x) * k,
             resolution: self.resolution + (target.resolution - self.resolution) * k,
             ..self.clone()
         }
@@ -508,6 +659,24 @@ mod tests {
 
     fn test_view() -> MapView {
         MapView::new_projected(&Point2::new(0.0, 0.0), 1.0)
+    }
+
+    #[test]
+    fn elevated_plane_picking_round_trips() {
+        use galileo_types::cartesian::{Point2, Size};
+        let view = super::MapView::new_projected(&Point2::new(0.0, 0.0), 5.0)
+            .with_size(Size::new(800.0, 600.0))
+            .with_dimension(super::MapDimension::ThreeD)
+            .with_rotation(0.6, 0.0)
+            .with_center_elevation(120.0);
+        let center = view
+            .screen_to_map_at_elevation(Point2::new(400.0, 300.0), 120.0)
+            .unwrap();
+        assert!(center.x().hypot(center.y()) < 2.0);
+        let ground = view
+            .screen_to_map_at_elevation(Point2::new(400.0, 300.0), 0.0)
+            .unwrap();
+        assert!((ground.y() - center.y()).abs() > 10.0);
     }
 
     #[test]

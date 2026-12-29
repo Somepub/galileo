@@ -236,7 +236,10 @@ impl VectorTileProvider {
                         *index,
                         style_id,
                         mvt_tile,
-                        PreparedTileState::Packed(packed.into()),
+                        PreparedTileState::Packed {
+                            packed: packed.into(),
+                            source: tile,
+                        },
                     );
                     packed_this_frame += 1;
                     needs_redraw = true;
@@ -258,6 +261,14 @@ impl VectorTileProvider {
             return None;
         };
         store.get_packed(index, style_id)
+    }
+
+    pub(super) fn get_source(
+        &self,
+        index: TileIndex,
+        style_id: VtStyleId,
+    ) -> Option<Arc<crate::render::render_bundle::RenderBundle>> {
+        self.tiles.try_read()?.get_source(index, style_id)
     }
 
     /// Returns raw tile data for the given index.

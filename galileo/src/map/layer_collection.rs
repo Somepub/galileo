@@ -135,6 +135,15 @@ impl LayerCollection {
         self.0.insert(index, layer.into());
     }
 
+    /// Moves a layer while preserving its visibility.
+    pub fn move_layer(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let entry = self.0.remove(from);
+        self.0.insert(to, entry);
+    }
+
     /// Removes a layer at `index`, shifting all layers after it to the left and returning the
     /// removed layer.
     ///

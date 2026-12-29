@@ -1084,8 +1084,15 @@ impl WgpuRenderer {
             return;
         };
 
+        let surface = (view.dimension() == crate::MapDimension::ThreeD)
+            .then(|| {
+                map.layers()
+                    .iter_visible()
+                    .find_map(|layer| layer.terrain_surface(view.crs()))
+            })
+            .flatten();
         for layer in map.layers().iter_visible() {
-            layer.render(view, &mut canvas);
+            layer.render_with_terrain(view, &mut canvas, surface.as_ref());
         }
 
         let needs_animation = canvas.draw_screen_sets();
@@ -2039,8 +2046,13 @@ impl WgpuPackedBundle {
 
         for mesh in meshes {
             let image = renderer_targets.pipelines.image_pipeline().create_mesh(
-                &renderer.device, textures.get(mesh.store_index).expect("mesh texture must exist").clone(),
-                &mesh.vertices, &mesh.indices,
+                &renderer.device,
+                textures
+                    .get(mesh.store_index)
+                    .expect("mesh texture must exist")
+                    .clone(),
+                &mesh.vertices,
+                &mesh.indices,
             );
             image_buffers.push(image);
         }
@@ -2130,7 +2142,13 @@ impl WgpuPackedBundle {
         bytes = bytes.saturating_add(
             self.image_buffers
                 .iter()
-                .map(|image| image.vertex_buffer.size() + image.mesh_indices.as_ref().map_or(0, |(buffer, _)| buffer.size()))
+                .map(|image| {
+                    image.vertex_buffer.size()
+                        + image
+                            .mesh_indices
+                            .as_ref()
+                            .map_or(0, |(buffer, _)| buffer.size())
+                })
                 .sum::<u64>(),
         );
         for screen_set in &self.screen_sets {

@@ -592,11 +592,14 @@ impl EguiMapState {
     }
 
     fn collect_attributions(&self, map: &Map) -> Option<Vec<Attribution>> {
-        let all_layer: Vec<Attribution> = map
-            .layers()
-            .iter()
-            .filter_map(|layer| layer.attribution())
-            .collect();
+        let mut all_layer: Vec<Attribution> = Vec::new();
+        for credit in map.layers().iter().flat_map(|layer| layer.attributions()) {
+            if !all_layer.iter().any(|existing| {
+                existing.get_text() == credit.get_text() && existing.get_url() == credit.get_url()
+            }) {
+                all_layer.push(credit);
+            }
+        }
 
         if all_layer.is_empty() {
             None
@@ -614,14 +617,14 @@ impl EguiMapState {
     }
 
     fn show_attributions(&self, ui: &mut egui::Ui, attributions: &[Attribution]) {
-        let mut is_first = true;
-        for attribution in attributions {
-            self.add_attribution_entry(ui, attribution);
-            if !is_first {
-                ui.label(" | ");
+        ui.horizontal_wrapped(|ui| {
+            for (index, attribution) in attributions.iter().enumerate() {
+                if index > 0 {
+                    ui.label("|");
+                }
+                self.add_attribution_entry(ui, attribution);
             }
-            is_first = false;
-        }
+        });
     }
 
     /// Returns the shared map instance.
@@ -811,7 +814,7 @@ impl EguiMapState {
             .render_to_texture_view(map, &self.texture_view)
         {
             self.map_redraw_count = self.map_redraw_count.saturating_add(1);
-            self.last_rendered_view = Some(map.view().clone());
+            self.last_rendered_view = Some(map.view().with_terrain_surface(map.terrain_surface()));
         }
     }
 

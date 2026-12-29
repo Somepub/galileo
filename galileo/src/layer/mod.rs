@@ -4,10 +4,12 @@ use std::any::Any;
 use std::sync::Arc;
 
 use crate::maybe_sync::{MaybeSend, MaybeSync};
+use galileo_types::geo::Crs;
 use parking_lot::RwLock;
 
 use crate::TileSchema;
 use crate::layer::attribution::Attribution;
+use crate::layer::scene_layer::TerrainSurface;
 use crate::messenger::Messenger;
 use crate::render::Canvas;
 use crate::view::MapView;
@@ -37,6 +39,23 @@ pub trait Layer: MaybeSend + MaybeSync {
     /// Prepares the layer for rendering with the given `view`. The preparation may include data downloading, decoding
     /// or other asynchronous operations which cannot be awaited for during render cycle..
     fn prepare(&self, view: &MapView);
+    /// Returns projected terrain elevation at a map coordinate when available.
+    fn elevation_at(&self, _x: f64, _y: f64) -> Option<f32> {
+        None
+    }
+    /// Returns an immutable surface for draping two-dimensional map features.
+    fn terrain_surface(&self, _crs: &Crs) -> Option<Arc<TerrainSurface>> {
+        None
+    }
+    /// Renders the layer with the current terrain surface, when available.
+    fn render_with_terrain(
+        &self,
+        view: &MapView,
+        canvas: &mut dyn Canvas,
+        _surface: Option<&Arc<TerrainSurface>>,
+    ) {
+        self.render(view, canvas);
+    }
     /// Sets the messenger for the layer. Messenger is used to notify the application when the layer thinks it should
     /// be updated on the screen.
     fn set_messenger(&mut self, messenger: Arc<dyn Messenger>);
@@ -57,6 +76,10 @@ pub trait Layer: MaybeSend + MaybeSync {
     }
     /// Returns the attribution of the layer, if available.
     fn attribution(&self) -> Option<Attribution>;
+    /// Returns all credits required by the layer.
+    fn attributions(&self) -> Vec<Attribution> {
+        self.attribution().into_iter().collect()
+    }
 }
 
 impl<T: Layer + 'static> Layer for Arc<RwLock<T>> {
@@ -66,6 +89,23 @@ impl<T: Layer + 'static> Layer for Arc<RwLock<T>> {
 
     fn prepare(&self, view: &MapView) {
         self.read().prepare(view)
+    }
+
+    fn elevation_at(&self, x: f64, y: f64) -> Option<f32> {
+        self.read().elevation_at(x, y)
+    }
+
+    fn terrain_surface(&self, crs: &Crs) -> Option<Arc<TerrainSurface>> {
+        self.read().terrain_surface(crs)
+    }
+
+    fn render_with_terrain(
+        &self,
+        view: &MapView,
+        canvas: &mut dyn Canvas,
+        surface: Option<&Arc<TerrainSurface>>,
+    ) {
+        self.read().render_with_terrain(view, canvas, surface)
     }
 
     fn set_messenger(&mut self, messenger: Arc<dyn Messenger>) {
@@ -94,6 +134,10 @@ impl<T: Layer + 'static> Layer for Arc<RwLock<T>> {
 
     fn attribution(&self) -> Option<Attribution> {
         self.read().attribution()
+    }
+
+    fn attributions(&self) -> Vec<Attribution> {
+        self.read().attributions()
     }
 }
 

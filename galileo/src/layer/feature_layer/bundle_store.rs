@@ -1,9 +1,12 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use galileo_types::cartesian::Vector2;
+use galileo_types::cartesian::{Rect, Vector2};
 
 use super::FeatureId;
+use crate::layer::scene_layer::{TerrainSurface, bounds_intersect};
 use crate::render::render_bundle::RenderBundle;
 use crate::render::{BundleSource, Canvas, PackedBundle};
 
@@ -18,10 +21,18 @@ impl BundleId {
     }
 }
 
+struct StoredBundle {
+    bundle: RenderBundle,
+    bounds: Option<Rect>,
+}
+
 pub(super) struct BundleStore {
     bundle_size_limit: usize,
     unpacked: Vec<(BundleId, RenderBundle)>,
     packed: HashMap<BundleId, Box<dyn PackedBundle>>,
+    sources: HashMap<BundleId, StoredBundle>,
+    surface: Option<Arc<TerrainSurface>>,
+    repack: VecDeque<BundleId>,
     feature_to_bundle_map: HashMap<FeatureId, BundleId>,
     required_update: UpdateType,
 }
@@ -64,17 +75,73 @@ impl BundleStore {
             bundle_size_limit,
             unpacked: vec![],
             packed: HashMap::new(),
+            sources: HashMap::new(),
+            surface: None,
+            repack: VecDeque::new(),
             feature_to_bundle_map: HashMap::new(),
             required_update: UpdateType::All,
         }
     }
 
-    pub(super) fn pack(&mut self, canvas: &dyn Canvas) {
+    pub(super) fn set_surface(&mut self, surface: Option<&Arc<TerrainSurface>>) {
+        let unchanged = match (&self.surface, surface) {
+            (None, None) => true,
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        if let (Some(previous), Some(surface)) = (self.surface.as_ref(), surface) {
+            let changes = surface.changes_since(previous);
+            let mut pending: HashSet<_> = self.repack.drain(..).collect();
+            for (&id, source) in &self.sources {
+                if source.bounds.is_some_and(|bounds| {
+                    changes
+                        .iter()
+                        .any(|change| bounds_intersect(bounds, *change, true))
+                }) {
+                    pending.insert(id);
+                }
+            }
+            self.repack = pending.into_iter().collect();
+        } else {
+            self.clear();
+        }
+        self.surface = surface.cloned();
+    }
+
+    fn pack_source(&self, canvas: &dyn Canvas, bundle: &RenderBundle) -> Box<dyn PackedBundle> {
+        if let Some(surface) = &self.surface {
+            let mut draped = bundle.clone();
+            draped.drape_on_terrain(surface);
+            canvas.pack_bundle(&draped)
+        } else {
+            canvas.pack_bundle(bundle)
+        }
+    }
+
+    pub(super) fn pack(&mut self, canvas: &dyn Canvas) -> bool {
         for (id, bundle) in std::mem::take(&mut self.unpacked) {
-            self.packed.insert(id, canvas.pack_bundle(&bundle));
+            self.packed.insert(id, self.pack_source(canvas, &bundle));
+            if self.surface.is_some() {
+                let bounds = bundle.terrain_bounds();
+                self.sources.insert(id, StoredBundle { bundle, bounds });
+            }
         }
 
+        let started = web_time::Instant::now();
+        while let Some(id) = self.repack.pop_front() {
+            if let Some(source) = self.sources.get(&id) {
+                let packed = self.pack_source(canvas, &source.bundle);
+                self.packed.insert(id, packed);
+            }
+            if started.elapsed() >= std::time::Duration::from_millis(4) {
+                break;
+            }
+        }
         self.required_update.updated();
+        !self.repack.is_empty()
     }
 
     pub(super) fn set_bundle_size_limit(&mut self, limit: usize) {
@@ -84,6 +151,8 @@ impl BundleStore {
     pub(super) fn clear(&mut self) {
         self.unpacked.clear();
         self.packed.clear();
+        self.sources.clear();
+        self.repack.clear();
         self.feature_to_bundle_map.clear();
         self.required_update.update_all();
     }
@@ -131,6 +200,7 @@ impl BundleStore {
             return;
         };
 
+        self.sources.remove(&bundle_id);
         if self.packed.remove(&bundle_id).is_none() {
             self.unpacked.retain(|(id, _)| *id != bundle_id);
         }
@@ -162,5 +232,80 @@ impl BundleSource for BundleStore {
         for bundle in self.packed.values() {
             visitor(&**bundle, 1.0, Vector2::default());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{any::Any, sync::Arc};
+
+    use galileo_types::cartesian::{Point3, Rect, Size};
+
+    use super::{BundleStore, FeatureId};
+    use crate::layer::scene_layer::{TerrainGrid, TerrainSurface};
+    use crate::render::render_bundle::RenderBundle;
+    use crate::render::{BundleToDraw, Canvas, PackedBundle, RenderOptions};
+
+    #[derive(Default)]
+    struct TestCanvas(parking_lot::Mutex<Vec<f32>>);
+
+    struct TestBundle;
+
+    impl PackedBundle for TestBundle {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    impl Canvas for TestCanvas {
+        fn size(&self) -> Size {
+            Size::new(100.0, 100.0)
+        }
+
+        fn pack_bundle(&self, bundle: &RenderBundle) -> Box<dyn PackedBundle> {
+            self.0.lock().push(bundle.screen_sets[0].anchor_point[2]);
+            Box::new(TestBundle)
+        }
+
+        fn draw_bundles(&mut self, _: &[BundleToDraw], _: RenderOptions) {}
+
+        fn draw_screen_sets(&mut self) -> bool {
+            false
+        }
+    }
+
+    fn grid(bounds: Rect, height: f32) -> TerrainGrid {
+        TerrainGrid::new(bounds, 2, 2, vec![height; 4]).unwrap()
+    }
+
+    #[test]
+    fn repacks_only_bundles_affected_by_new_terrain() {
+        let a = grid(Rect::new(90.0, 0.0, 110.0, 20.0), 10.0);
+        let b = grid(Rect::new(0.0, 0.0, 20.0, 20.0), 20.0);
+        let mut store = BundleStore::new(0);
+        let canvas = TestCanvas::default();
+        store.set_surface(Some(&Arc::new(TerrainSurface::new(vec![a.clone()]))));
+        for x in [5.0, 100.0] {
+            store.with_bundle(
+                |bundle| {
+                    bundle.add_screen_circle(
+                        &Point3::new(x, 5.0, 0.0),
+                        2.0,
+                        [255; 4],
+                        None,
+                        Default::default(),
+                        false,
+                    );
+                    FeatureId::next()
+                },
+                1.0,
+            );
+        }
+        store.pack(&canvas);
+        assert_eq!(&*canvas.0.lock(), &[0.0, 10.0]);
+        canvas.0.lock().clear();
+        store.set_surface(Some(&Arc::new(TerrainSurface::new(vec![a, b]))));
+        while store.pack(&canvas) {}
+        assert_eq!(&*canvas.0.lock(), &[20.0]);
     }
 }

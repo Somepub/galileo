@@ -53,6 +53,16 @@ async fn renders_loaded_raster_tiles_on_globe() {
         corner[..3].iter().all(|&channel| channel < 10),
         "corner {corner:?}"
     );
+    let flat = map.view().with_dimension(galileo::MapDimension::TwoD);
+    map.set_view(flat);
+    for _ in 0..10 {
+        map.load_layers();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        renderer.render(&map).unwrap();
+    }
+    let pixels = renderer.get_image().await.unwrap();
+    let corner = &pixels[..4];
+    assert!(corner[0] > 150, "flat corner {corner:?}");
 }
 
 #[tokio::test]
@@ -61,8 +71,36 @@ async fn renders_terrain_and_updates_model_pose() {
     use galileo::layer::scene_layer::{
         SceneLayer, SceneModel, ScenePose, TerrainGrid, TerrainTile,
     };
+    use galileo::{
+        MapView, Messenger,
+        layer::{Layer, attribution::Attribution},
+        render::Canvas,
+    };
     use galileo_types::{cartesian::Rect, geo::Crs};
+    use std::any::Any;
     use std::sync::Arc;
+
+    struct Combined {
+        model: SceneLayer,
+        terrain: SceneLayer,
+    }
+
+    impl Layer for Combined {
+        fn render(&self, view: &MapView, canvas: &mut dyn Canvas) {
+            SceneLayer::render_many(&[&self.model, &self.terrain, &self.model], view, canvas);
+        }
+        fn prepare(&self, _: &MapView) {}
+        fn set_messenger(&mut self, _: Arc<dyn Messenger>) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn attribution(&self) -> Option<Attribution> {
+            None
+        }
+    }
 
     let size = Size::new(512, 512);
     let mut renderer = WgpuRenderer::new_with_texture_rt(size)
@@ -79,7 +117,8 @@ async fn renders_terrain_and_updates_model_pose() {
         vec![0.; 4],
     )
     .unwrap();
-    scene.set_terrain(vec![TerrainTile::new(grid, Arc::new(texture))]);
+    let terrain = SceneLayer::new(Crs::EPSG3857);
+    terrain.set_terrain(vec![TerrainTile::new(grid, Arc::new(texture))]);
     let model = SceneModel::new(
         vec![
             [-50_000., -50_000., 0.],
@@ -100,7 +139,10 @@ async fn renders_terrain_and_updates_model_pose() {
     let mut map = MapBuilder::default()
         .with_latlon(0., 0.)
         .with_resolution(1000.)
-        .with_layer(scene.clone())
+        .with_layer(Combined {
+            model: scene.clone(),
+            terrain,
+        })
         .build();
     map.set_size(Size::new(512., 512.));
     renderer.render(&map).unwrap();

@@ -173,10 +173,20 @@ impl WorldRenderSet {
         index
     }
 
-    pub(crate) fn add_image_mesh(&mut self, image: Arc<DecodedImage>, vertices: Vec<ImageVertex>, indices: Vec<u32>) {
+    pub(crate) fn add_image_mesh(
+        &mut self,
+        image: Arc<DecodedImage>,
+        vertices: Vec<ImageVertex>,
+        indices: Vec<u32>,
+    ) {
         let store_index = self.add_image_to_store(image);
-        self.buffer_size += vertices.len() * size_of::<ImageVertex>() + indices.len() * size_of::<u32>();
-        self.meshes.push(ImageMeshInfo { store_index, vertices, indices });
+        self.buffer_size +=
+            vertices.len() * size_of::<ImageVertex>() + indices.len() * size_of::<u32>();
+        self.meshes.push(ImageMeshInfo {
+            store_index,
+            vertices,
+            indices,
+        });
     }
 
     fn add_image_to_store(&mut self, image: Arc<DecodedImage>) -> usize {

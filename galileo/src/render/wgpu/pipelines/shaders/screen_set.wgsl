@@ -14,6 +14,7 @@ struct VertexInput {
     @location(0) position: vec2<f32>,
     @location(1) color: vec4<u32>,
     @location(2) segment: vec4<f32>,
+    @location(3) segment_height: f32,
 }
 
 struct SetInput {
@@ -44,7 +45,7 @@ fn vs_main(
 
     var local = vertex.position;
     if vertex.segment.z > 0.0 {
-        let start = transform.view_proj * vec4<f32>(screen_set.anchor.xy - vertex.segment.xy, screen_set.anchor.z, 1.0);
+        let start = transform.view_proj * vec4<f32>(screen_set.anchor.xy - vertex.segment.xy, screen_set.anchor.z - vertex.segment_height, 1.0);
         let delta = (position_normalized.xy - start.xy / start.w) / (2.0 * transform.inv_screen_size);
         let clearance = vertex.segment.z;
         let available = length(delta) - 2.0 * clearance;

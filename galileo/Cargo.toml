@@ -34,6 +34,7 @@ chumsky = { workspace = true }
 either = { workspace = true }
 futures-intrusive = { workspace = true }
 futures = { workspace = true }
+gltf = { version = "1.4", default-features = false, features = ["utils"] }
 galileo-mvt = { workspace = true }
 galileo-types = { workspace = true }
 geojson = { workspace = true, optional = true }

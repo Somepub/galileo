@@ -19,6 +19,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::layer::Layer;
 use crate::layer::attribution::Attribution;
+use crate::layer::scene_layer::TerrainSurface;
 use crate::messenger::Messenger;
 use crate::render::{Canvas, RenderOptions};
 use crate::view::MapView;
@@ -230,9 +231,11 @@ where
         view: &MapView,
         canvas: &mut dyn Canvas,
         projection: impl Deref<Target = Proj>,
+        surface: Option<&Arc<TerrainSurface>>,
     ) {
         let lod = self.select_lod(view.resolution());
         let mut store = lod.bundles.lock();
+        store.set_surface(surface);
         let dpi_scale_factor = view.dpi_scale_factor();
 
         let ids: Vec<_> = match store.required_update() {
@@ -266,7 +269,9 @@ where
             );
         }
 
-        store.pack(canvas);
+        if store.pack(canvas) {
+            self.request_redraw();
+        }
         if processed < ids.len() {
             store.defer_updates(ids[processed..].iter().copied());
             self.request_redraw();
@@ -372,7 +377,18 @@ where
         let Some(projection) = self.get_projection(view.crs()) else {
             return;
         };
-        self.render_with_projection(view, canvas, &projection);
+        self.render_with_projection(view, canvas, &projection, None);
+    }
+
+    fn render_with_terrain(
+        &self,
+        view: &MapView,
+        canvas: &mut dyn Canvas,
+        surface: Option<&Arc<TerrainSurface>>,
+    ) {
+        if let Some(projection) = self.get_projection(view.crs()) {
+            self.render_with_projection(view, canvas, &projection, surface);
+        }
     }
 
     fn prepare(&self, _view: &MapView) {
@@ -444,7 +460,18 @@ where
         let Some(projection) = self.get_projection(view.crs()) else {
             return;
         };
-        self.render_with_projection(view, canvas, projection);
+        self.render_with_projection(view, canvas, projection, None);
+    }
+
+    fn render_with_terrain(
+        &self,
+        view: &MapView,
+        canvas: &mut dyn Canvas,
+        surface: Option<&Arc<TerrainSurface>>,
+    ) {
+        if let Some(projection) = self.get_projection(view.crs()) {
+            self.render_with_projection(view, canvas, projection, surface);
+        }
     }
 
     fn prepare(&self, _view: &MapView) {
@@ -505,7 +532,7 @@ where
         }
 
         let projection = self.get_projection();
-        self.render_with_projection(view, canvas, &projection);
+        self.render_with_projection(view, canvas, &projection, None);
     }
 
     fn prepare(&self, _view: &MapView) {

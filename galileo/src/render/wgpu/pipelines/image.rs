@@ -99,7 +99,13 @@ impl ImagePipeline {
         }
     }
 
-    pub fn create_mesh(&self, device: &Device, texture: Arc<WgpuTexture>, vertices: &[ImageVertex], indices: &[u32]) -> WgpuImage {
+    pub fn create_mesh(
+        &self,
+        device: &Device,
+        texture: Arc<WgpuTexture>,
+        vertices: &[ImageVertex],
+        indices: &[u32],
+    ) -> WgpuImage {
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Textured mesh vertices"),
             usage: wgpu::BufferUsages::VERTEX,
@@ -110,7 +116,11 @@ impl ImagePipeline {
             usage: wgpu::BufferUsages::INDEX,
             contents: bytemuck::cast_slice(indices),
         });
-        WgpuImage { texture, vertex_buffer, mesh_indices: Some((index_buffer, indices.len() as u32)) }
+        WgpuImage {
+            texture,
+            vertex_buffer,
+            mesh_indices: Some((index_buffer, indices.len() as u32)),
+        }
     }
 
     pub fn render<'a>(

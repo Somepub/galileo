@@ -1,10 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
-use galileo_types::cartesian::Size;
+use galileo_types::cartesian::{CartesianPoint2d, CartesianPoint3d, Point2, Size};
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use web_time::SystemTime;
 
 use crate::layer::Layer;
+use crate::layer::scene_layer::TerrainSurface;
 use crate::messenger::Messenger;
 use crate::view::MapView;
 
@@ -27,7 +28,7 @@ const FRAME_DURATION: Duration = Duration::from_millis(16);
 pub struct Map {
     view: MapView,
     layers: LayerCollection,
-    messenger: Option<Box<dyn Messenger + Send + Sync + 'static>>,
+    messenger: Option<Arc<dyn Messenger + Send + Sync + 'static>>,
     animation: Option<AnimationParameters>,
 }
 
@@ -48,7 +49,7 @@ impl Map {
         Self {
             view,
             layers: layers.into(),
-            messenger,
+            messenger: messenger.map(Arc::from),
             animation: None,
         }
     }
@@ -61,6 +62,55 @@ impl Map {
     /// Current view of the map.
     pub fn view(&self) -> &MapView {
         &self.view
+    }
+
+    /// Returns the visible terrain surface, if one is available.
+    pub fn terrain_surface(&self) -> Option<Arc<TerrainSurface>> {
+        (self.view.dimension() == crate::MapDimension::ThreeD)
+            .then(|| {
+                self.layers
+                    .iter_visible()
+                    .find_map(|layer| layer.terrain_surface(self.view.crs()))
+            })
+            .flatten()
+    }
+
+    /// Projects a map position onto the screen using the current terrain elevation.
+    pub fn map_to_screen(&self, position: Point2) -> Option<Point2> {
+        let height = self
+            .terrain_elevation(position.x(), position.y())
+            .unwrap_or(0.0);
+        self.view
+            .map_to_screen_at_elevation(position, f64::from(height))
+    }
+
+    /// Converts a screen point to map coordinates, accounting for available terrain.
+    pub fn screen_to_map(&self, screen: Point2) -> Option<Point2> {
+        if let Some(surface) = self.terrain_surface() {
+            self.view.screen_to_map_on_terrain(screen, &surface)
+        } else {
+            self.view.screen_to_map(screen)
+        }
+    }
+
+    fn terrain_elevation(&self, x: f64, y: f64) -> Option<f32> {
+        self.terrain_surface()?.elevation_at(x, y)
+    }
+
+    fn update_camera_elevation(&mut self) {
+        let Some(position) = self.view.projected_position() else {
+            return;
+        };
+        let elevation = if self.view.dimension() == crate::MapDimension::ThreeD {
+            self.terrain_elevation(position.x(), position.y())
+                .map(f64::from)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        if (position.z() - elevation).abs() > 0.01 {
+            self.view = self.view.with_center_elevation(elevation);
+        }
     }
 
     /// Returns the list of map's layers.
@@ -78,8 +128,10 @@ impl Map {
     where
         T: Layer + 'static,
     {
+        if let Some(messenger) = &self.messenger {
+            layer.write().set_messenger(messenger.clone());
+        }
         self.layers.push(layer);
-
         if let Some(messenger) = &self.messenger {
             messenger.request_redraw();
         }
@@ -123,6 +175,7 @@ impl Map {
     /// Update the view of the map before the rendering in case [`Map::animate_to`] was called.
     pub fn animate(&mut self) {
         let Some(animation) = &self.animation else {
+            self.update_camera_elevation();
             return;
         };
 
@@ -154,6 +207,7 @@ impl Map {
                 .with_dpi_scale_factor(dpi_scale_factor);
         }
 
+        self.update_camera_elevation();
         self.redraw();
     }
 
@@ -186,7 +240,7 @@ impl Map {
     /// Sets the new event messenger for the map.
     pub fn set_messenger(&mut self, messenger: Option<impl Messenger + Send + Sync + 'static>) {
         self.messenger =
-            messenger.map(|messenger| Box::new(messenger) as Box<dyn Messenger + Send + Sync>);
+            messenger.map(|messenger| Arc::new(messenger) as Arc<dyn Messenger + Send + Sync>);
     }
 
     /// Removes the current messenger from the map.
@@ -229,5 +283,68 @@ mod tests {
         map.animate();
         assert_eq!(map.view().size(), Size::new(720.0, 900.0));
         assert_eq!(map.view().dpi_scale_factor(), 2.0);
+    }
+}
+
+#[cfg(test)]
+mod terrain_tests {
+    use super::Map;
+    use crate::{
+        MapDimension, MapView,
+        decoded_image::DecodedImage,
+        layer::scene_layer::{SceneLayer, TerrainGrid, TerrainTile},
+    };
+    use galileo_types::{
+        cartesian::{CartesianPoint2d, Point2, Rect, Size},
+        geo::Crs,
+    };
+    use std::sync::Arc;
+
+    fn terrain_map(dimension: MapDimension) -> Map {
+        let grid = TerrainGrid::new(
+            Rect::new(-1000.0, -1000.0, 1000.0, 1000.0),
+            2,
+            2,
+            vec![100.0, 200.0, 250.0, 350.0],
+        )
+        .unwrap();
+        let image = DecodedImage::from_raw(vec![255; 4], Size::new(1, 1)).unwrap();
+        let scene = SceneLayer::new(Crs::EPSG3857);
+        scene.set_terrain(vec![TerrainTile::new(grid, Arc::new(image))]);
+        let view = MapView::new_projected(&Point2::new(0.0, 0.0), 1.0)
+            .with_size(Size::new(800.0, 600.0))
+            .with_dimension(dimension)
+            .with_rotation(0.7, 0.2)
+            .with_center_elevation(225.0);
+        Map::new(view, vec![Box::new(scene)], None)
+    }
+
+    #[test]
+    fn terrain_projection_and_picking_round_trip() {
+        let map = terrain_map(MapDimension::ThreeD);
+        let snapshot = map.view().with_terrain_surface(map.terrain_surface());
+        for point in [
+            Point2::new(0.0, 0.0),
+            Point2::new(150.0, 80.0),
+            Point2::new(-120.0, -50.0),
+        ] {
+            let screen = map.map_to_screen(point).unwrap();
+            let recovered = map.screen_to_map(screen).unwrap();
+            assert!((recovered.x() - point.x()).hypot(recovered.y() - point.y()) < 0.1);
+            let ui_screen = snapshot.map_to_screen(point).unwrap();
+            assert!((ui_screen.x() - screen.x()).hypot(ui_screen.y() - screen.y()) < 0.001);
+            let ui_point = snapshot.screen_to_map(screen).unwrap();
+            assert!((ui_point.x() - point.x()).hypot(ui_point.y() - point.y()) < 0.1);
+        }
+    }
+
+    #[test]
+    fn two_dimensional_views_ignore_terrain() {
+        let map = terrain_map(MapDimension::TwoD);
+        let point = Point2::new(50.0, 30.0);
+        assert!(map.terrain_surface().is_none());
+        let screen = map.map_to_screen(point).unwrap();
+        let plane = map.view().map_to_screen_at_elevation(point, 0.0).unwrap();
+        assert_eq!(screen, plane);
     }
 }
