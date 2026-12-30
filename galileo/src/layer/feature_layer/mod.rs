@@ -28,7 +28,7 @@ mod feature_store;
 pub mod symbol;
 
 mod bundle_store;
-use bundle_store::{BundleStore, UpdateType};
+use bundle_store::BundleStore;
 pub use feature::Feature;
 use feature_store::VecFeatureStore;
 pub use feature_store::{FeatureId, FeatureStore};
@@ -235,40 +235,31 @@ where
         let mut store = lod.bundles.lock();
         let dpi_scale_factor = view.dpi_scale_factor();
 
-        let ids: Vec<_> = match store.required_update() {
-            UpdateType::All => self.features.iter().map(|(id, _)| id).collect(),
-            UpdateType::Selected(ids) => ids.into_iter().collect(),
-            UpdateType::None => Vec::new(),
-        };
+        store.begin_rebuild(self.features.iter().map(|(id, _)| id));
         let started = web_time::Instant::now();
         let can_schedule_more = self.messenger.read().is_some();
         let mut processed = 0;
-        for id in &ids {
-            if can_schedule_more
-                && (processed >= 256
-                    || (processed > 0 && started.elapsed() >= std::time::Duration::from_millis(4)))
-            {
+        while !can_schedule_more
+            || processed == 0
+            || (processed < 256 && started.elapsed() < std::time::Duration::from_millis(4))
+        {
+            let Some(id) = store.next_pending() else {
                 break;
-            }
+            };
             processed += 1;
-            let Some(feature) = self.features.get(*id) else {
+            let Some(feature) = self.features.get(id) else {
                 continue;
             };
-            store.with_bundle(
-                |bundle| {
-                    if let Some(projected) = feature.geometry().project(&*projection) {
-                        self.symbol
-                            .render(feature, &projected, lod.min_resolution, bundle);
-                    }
-                    *id
-                },
-                dpi_scale_factor,
-            );
+            store.render_feature(id, dpi_scale_factor, |bundle| {
+                if let Some(projected) = feature.geometry().project(&*projection) {
+                    self.symbol
+                        .render(feature, &projected, lod.min_resolution, bundle);
+                }
+            });
         }
 
         store.pack(canvas);
-        if processed < ids.len() {
-            store.defer_updates(ids[processed..].iter().copied());
+        if store.needs_rebuild() {
             self.request_redraw();
         }
 
@@ -549,7 +540,7 @@ mod batch_tests {
     use galileo_types::cartesian::Size;
     use galileo_types::geometry::Geom;
 
-    struct CountBundle(usize);
+    struct CountBundle(Vec<f32>);
     struct DotSymbol;
     impl Symbol<GeoPoint2d> for DotSymbol {
         fn render(
@@ -571,20 +562,25 @@ mod batch_tests {
     }
 
     #[derive(Default)]
-    struct CountCanvas(usize);
+    struct CountCanvas(usize, Vec<f32>);
     impl Canvas for CountCanvas {
         fn size(&self) -> Size {
             Size::new(100.0, 100.0)
         }
         fn pack_bundle(&self, bundle: &RenderBundle) -> Box<dyn PackedBundle> {
-            Box::new(CountBundle(bundle.world_set.points.len()))
+            let points = &bundle.world_set.points;
+            Box::new(CountBundle(
+                points.iter().map(|point| point.position[0]).collect(),
+            ))
         }
         fn draw_bundles(&mut self, _: &[BundleToDraw], _: RenderOptions) {}
         fn draw_bundle_source(&mut self, source: &dyn BundleSource, _: RenderOptions) {
-            self.0 = 0;
+            self.1.clear();
             source.visit(&mut |bundle, _, _| {
-                self.0 += bundle.as_any().downcast_ref::<CountBundle>().unwrap().0
+                let bundle = bundle.as_any().downcast_ref::<CountBundle>().unwrap();
+                self.1.extend_from_slice(&bundle.0);
             });
+            self.0 = self.1.len();
         }
         fn draw_screen_sets(&mut self) -> bool {
             false
@@ -622,6 +618,73 @@ mod batch_tests {
             layer.render(&view, &mut canvas);
         }
         assert_eq!(canvas.0, 398);
+    }
+
+    #[test]
+    fn nothing_disappears_while_a_large_batch_is_redrawn() {
+        let points: Vec<_> = (0..600)
+            .map(|index| GeoPoint2d::latlon(59.0, 24.0 + index as f64 * 0.00001))
+            .collect();
+        let mut layer: FeatureLayer<_, _, _, GeoSpace2d> =
+            FeatureLayer::new(points, DotSymbol, Crs::EPSG3857);
+        let view = MapView::new(&GeoPoint2d::latlon(59.0, 24.0), 1.0);
+        let mut canvas = CountCanvas::default();
+        layer.render(&view, &mut canvas);
+        assert_eq!(canvas.0, 600);
+
+        layer.set_messenger(Arc::new(DummyMessenger {}));
+        let ids: Vec<_> = layer.features().iter().map(|(id, _)| id).collect();
+        for id in ids {
+            layer.update_feature(id);
+            layer.render(&view, &mut canvas);
+            assert_eq!(canvas.0, 600);
+        }
+    }
+
+    #[test]
+    fn changes_show_up_while_every_frame_asks_for_another_redraw() {
+        let points: Vec<_> = (0..600)
+            .map(|index| GeoPoint2d::latlon(59.0, 24.0 + index as f64 * 0.00001))
+            .collect();
+        let mut layer: FeatureLayer<_, _, _, GeoSpace2d> =
+            FeatureLayer::new(points, DotSymbol, Crs::EPSG3857);
+        let view = MapView::new(&GeoPoint2d::latlon(59.0, 24.0), 1.0);
+        let mut canvas = CountCanvas::default();
+        layer.render(&view, &mut canvas);
+        layer.set_messenger(Arc::new(DummyMessenger {}));
+        let ids: Vec<_> = layer.features().iter().map(|(id, _)| id).collect();
+        layer.features_mut().remove(ids[0]);
+        for _ in 0..1_300 {
+            for id in &ids {
+                layer.update_feature(*id);
+            }
+            layer.render(&view, &mut canvas);
+        }
+        assert_eq!(canvas.0, 599);
+    }
+
+    #[test]
+    fn redrawing_a_feature_keeps_its_place_in_the_drawing_order() {
+        let mut layer: FeatureLayer<_, _, _, GeoSpace2d> =
+            FeatureLayer::new(Vec::new(), DotSymbol, Crs::EPSG3857);
+        let view = MapView::new(&GeoPoint2d::latlon(59.0, 24.0), 1.0);
+        let mut canvas = CountCanvas::default();
+        let mut ids = Vec::new();
+        for index in 0..20 {
+            let point = GeoPoint2d::latlon(59.0, 24.0 + f64::from(index) * 0.01);
+            ids.push(layer.features_mut().add(point));
+            layer.update_feature(ids[index as usize]);
+            layer.render(&view, &mut canvas);
+        }
+        assert_eq!(canvas.0, 20);
+        assert!(canvas.1.is_sorted());
+
+        for id in ids {
+            layer.update_feature(id);
+            layer.render(&view, &mut canvas);
+            assert_eq!(canvas.0, 20);
+            assert!(canvas.1.is_sorted());
+        }
     }
 
     #[test]

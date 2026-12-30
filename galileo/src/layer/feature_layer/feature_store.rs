@@ -18,7 +18,7 @@ use uuid::Uuid;
 /// be used for different features in different layers.
 ///
 /// To get a unique value of a `FeatureId` use [`FeatureId::next()`].
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FeatureId(u64);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
