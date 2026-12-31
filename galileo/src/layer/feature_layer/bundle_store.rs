@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use ahash::{HashMap, HashMapExt, HashSet};
 use galileo_types::cartesian::Vector2;
@@ -49,6 +50,15 @@ impl UpdateType {
             UpdateType::Selected(selected) => {
                 selected.insert(id);
             }
+        }
+    }
+}
+
+impl Rebuild {
+    fn pack(&mut self, count: usize, canvas: &dyn Canvas) {
+        for unpacked in self.unpacked.drain(..count) {
+            let packed = canvas.pack_bundle(&unpacked.bundle);
+            self.packed.push((unpacked.id, packed));
         }
     }
 }
@@ -132,8 +142,16 @@ impl BundleStore {
         let rebuild = self.rebuild.get_or_insert_default();
 
         let has_room = rebuild.unpacked.last().is_some_and(|last| {
+            let between = (
+                Bound::Excluded(last.id),
+                Bound::Excluded(BundleId(feature_id)),
+            );
             last.dpi_scale_factor == dpi_scale_factor
                 && last.bundle.world_set.approx_buffer_size() < bundle_size_limit
+                && self
+                    .packed
+                    .range(between)
+                    .all(|(id, _)| rebuild.replaced.contains(id))
         });
         if !has_room {
             rebuild.unpacked.push(UnpackedBundle {
@@ -149,6 +167,12 @@ impl BundleStore {
         }
     }
 
+    pub(super) fn pack_full_bundles(&mut self, canvas: &dyn Canvas) {
+        if let Some(rebuild) = &mut self.rebuild {
+            rebuild.pack(rebuild.unpacked.len().saturating_sub(1), canvas);
+        }
+    }
+
     pub(super) fn pack(&mut self, canvas: &dyn Canvas) {
         let Some(rebuild) = &mut self.rebuild else {
             return;
@@ -158,10 +182,7 @@ impl BundleStore {
         let can_show = is_complete || rebuild.replaced.is_empty();
         let still_open = usize::from(!can_show);
         let ready = rebuild.unpacked.len().saturating_sub(still_open);
-        for unpacked in rebuild.unpacked.drain(..ready) {
-            let packed = canvas.pack_bundle(&unpacked.bundle);
-            rebuild.packed.push((unpacked.id, packed));
-        }
+        rebuild.pack(ready, canvas);
 
         if !can_show {
             return;

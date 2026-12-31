@@ -256,6 +256,7 @@ where
                         .render(feature, &projected, lod.min_resolution, bundle);
                 }
             });
+            store.pack_full_bundles(canvas);
         }
 
         store.pack(canvas);
@@ -685,6 +686,82 @@ mod batch_tests {
             assert_eq!(canvas.0, 20);
             assert!(canvas.1.is_sorted());
         }
+    }
+
+    #[test]
+    fn slow_uploads_are_spread_over_several_frames() {
+        #[derive(Default)]
+        struct SlowCanvas(std::cell::Cell<usize>);
+        impl Canvas for SlowCanvas {
+            fn size(&self) -> Size {
+                Size::new(100.0, 100.0)
+            }
+            fn pack_bundle(&self, _: &RenderBundle) -> Box<dyn PackedBundle> {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                self.0.set(self.0.get() + 1);
+                Box::new(CountBundle(Vec::new()))
+            }
+            fn draw_bundles(&mut self, _: &[BundleToDraw], _: RenderOptions) {}
+            fn draw_bundle_source(&mut self, _: &dyn BundleSource, _: RenderOptions) {}
+            fn draw_screen_sets(&mut self) -> bool {
+                false
+            }
+        }
+
+        let points: Vec<_> = (0..40)
+            .map(|index| GeoPoint2d::latlon(59.0, 24.0 + f64::from(index) * 0.01))
+            .collect();
+        let mut layer: FeatureLayer<_, _, _, GeoSpace2d> =
+            FeatureLayer::new(points, DotSymbol, Crs::EPSG3857).with_options(FeatureLayerOptions {
+                buffer_size_limit: 1,
+                ..Default::default()
+            });
+        layer.set_messenger(Arc::new(DummyMessenger {}));
+        let view = MapView::new(&GeoPoint2d::latlon(59.0, 24.0), 1.0);
+        let mut canvas = SlowCanvas::default();
+        let ids: Vec<_> = layer.features().iter().map(|(id, _)| id).collect();
+        for _ in 0..2 {
+            for _ in 0..40 {
+                let before = canvas.0.get();
+                layer.render(&view, &mut canvas);
+                assert!(canvas.0.get() - before <= 4);
+            }
+            assert_eq!(canvas.0.take(), 40);
+            ids.iter().for_each(|id| layer.update_feature(*id));
+        }
+    }
+
+    #[test]
+    fn redrawing_scattered_features_keeps_the_drawing_order_across_bundles() {
+        let points: Vec<_> = (0..60)
+            .map(|index| GeoPoint2d::latlon(59.0, 24.0 + f64::from(index) * 0.01))
+            .collect();
+        let mut layer: FeatureLayer<_, _, _, GeoSpace2d> =
+            FeatureLayer::new(points, DotSymbol, Crs::EPSG3857).with_options(FeatureLayerOptions {
+                buffer_size_limit: 100,
+                ..Default::default()
+            });
+        let view = MapView::new(&GeoPoint2d::latlon(59.0, 24.0), 1.0);
+        let mut canvas = CountCanvas::default();
+        layer.render(&view, &mut canvas);
+        assert!(canvas.1.is_sorted());
+
+        let ids: Vec<_> = layer.features().iter().map(|(id, _)| id).collect();
+        for step in [59, 30, 17, 7, 2] {
+            for id in ids.iter().step_by(step) {
+                layer.update_feature(*id);
+            }
+            layer.render(&view, &mut canvas);
+            assert_eq!(canvas.0, 60);
+            assert!(canvas.1.is_sorted(), "step={step}");
+        }
+
+        layer.features_mut().remove(ids[20]);
+        layer.update_feature(ids[20]);
+        layer.update_feature(ids[45]);
+        layer.render(&view, &mut canvas);
+        assert_eq!(canvas.0, 59);
+        assert!(canvas.1.is_sorted());
     }
 
     #[test]

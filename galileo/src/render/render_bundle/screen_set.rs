@@ -115,7 +115,8 @@ impl ScreenRenderSet {
         N: AsPrimitive<f32>,
         P: CartesianPoint3d<Num = N>,
     {
-        match TextService::shape(text, style, offset, 1.0) {
+        let shaping = TextService::shape(text, style, offset, 1.0);
+        match shaping.as_deref() {
             Ok(TextShaping::Tessellation { glyphs, .. }) => {
                 let mut vertices = vec![];
                 let mut indices = vec![];
@@ -125,7 +126,7 @@ impl ScreenRenderSet {
                 for glyph in glyphs {
                     let vertices_start = vertices.len() as u32;
 
-                    for vertex in glyph.vertices {
+                    for vertex in &glyph.vertices {
                         let vertex_bbox =
                             Rect::from_point(&Point2::new(vertex.position[0], vertex.position[1]));
 
@@ -141,7 +142,7 @@ impl ScreenRenderSet {
                         });
                     }
 
-                    for index in glyph.indices {
+                    for index in &glyph.indices {
                         indices.push(index + vertices_start);
                     }
                 }

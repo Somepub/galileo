@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::Color;
 
 pub(crate) mod font_provider;
+mod shape_cache;
 pub mod text_service;
 
 pub(crate) use text_service::TextService;

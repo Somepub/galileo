@@ -714,11 +714,12 @@ impl WorldRenderSet {
         N: AsPrimitive<f32>,
         P: CartesianPoint3d<Num = N>,
     {
-        match TextService::shape(text, style, offset, self.dpi_scale_factor) {
+        let shaping = TextService::shape(text, style, offset, self.dpi_scale_factor);
+        match shaping.as_deref() {
             Ok(TextShaping::Tessellation { glyphs, .. }) => {
                 for glyph in glyphs {
                     let vertices_start = self.poly_tessellation.vertices.len() as u32;
-                    for vertex in glyph.vertices {
+                    for vertex in &glyph.vertices {
                         self.poly_tessellation.vertices.push(PolyVertex {
                             position: [position.x().as_(), position.y().as_(), position.z().as_()],
                             normal: vertex.position,
@@ -726,7 +727,7 @@ impl WorldRenderSet {
                             norm_limit: f32::MAX,
                         });
                     }
-                    for index in glyph.indices {
+                    for index in &glyph.indices {
                         self.poly_tessellation.indices.push(index + vertices_start);
                     }
                 }
