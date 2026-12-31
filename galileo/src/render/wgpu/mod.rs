@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 use ahash::HashMap;
 use cfg_if::cfg_if;
 use effects::horizon::HorizonPipeline;
+use effects::space::SpacePipeline;
 use galileo_types::cartesian::{CartesianPoint2d, Point2, Rect, Size, Vector2};
 use lyon::tessellation::VertexBuffers;
 use nalgebra::{Point4, Rotation3, Vector3};
@@ -28,6 +29,7 @@ use super::{BundleSlice, BundleSource, Canvas, PackedBundle, RenderOptions};
 use crate::Color;
 use crate::decoded_image::DecodedImage;
 use crate::error::GalileoError;
+use crate::globe::Globe;
 use crate::map::Map;
 use crate::render::render_bundle::RenderBundle;
 use crate::render::render_bundle::world_set::{PointInstance, PolyVertex, WorldRenderSet};
@@ -41,6 +43,20 @@ mod pipelines;
 pub use effects::horizon::HorizonOptions;
 
 const DEFAULT_BACKGROUND: Color = Color::WHITE;
+
+/// Describes a shader which uses the shared map projection.
+macro_rules! map_shader {
+    ($path:literal) => {
+        wgpu::ShaderModuleDescriptor {
+            label: Some($path),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("../shaders/view.wgsl"), include_str!($path)).into(),
+            ),
+        }
+    };
+}
+pub(crate) use map_shader;
+
 const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth24PlusStencil8;
 const TARGET_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
@@ -246,6 +262,7 @@ struct RendererTargets {
     stencil_view_multisample: Option<TextureView>,
     stencil_view: TextureView,
     horizon_effect: Option<HorizonPipeline>,
+    space_effect: Option<SpacePipeline>,
 }
 
 enum RenderTarget {
@@ -395,6 +412,7 @@ impl WgpuRenderer {
                 stencil_view_multisample,
                 stencil_view,
                 horizon_effect,
+                space_effect,
             }) if new_target.size() == render_target.size() => {
                 let pipelines = if new_target.format() == render_target.format() {
                     pipelines
@@ -409,6 +427,7 @@ impl WgpuRenderer {
                     stencil_view_multisample,
                     stencil_view,
                     horizon_effect,
+                    space_effect,
                 })
             }
             _ => self.renderer_targets = Some(self.create_renderer_targets(new_target)),
@@ -438,6 +457,8 @@ impl WgpuRenderer {
             )
         });
 
+        let space_effect = self.create_space_effect(format, &pipelines);
+
         RendererTargets {
             render_target,
             pipelines,
@@ -445,7 +466,24 @@ impl WgpuRenderer {
             stencil_view_multisample,
             stencil_view,
             horizon_effect,
+            space_effect,
         }
+    }
+
+    /// Creates the surroundings of the globe. They are part of the sky, so they are controlled by the same options.
+    fn create_space_effect(
+        &self,
+        format: TextureFormat,
+        pipelines: &Pipelines,
+    ) -> Option<SpacePipeline> {
+        (cfg!(feature = "scene-3d") && self.horizon_options.is_some()).then(|| {
+            SpacePipeline::create(
+                &self.device,
+                format,
+                &pipelines.map_view_bind_group_layout,
+                self.antialiasing,
+            )
+        })
     }
 
     /// Creates a new wgpu renderer that renders the map to the given window. The given size must be equal to the
@@ -623,6 +661,7 @@ impl WgpuRenderer {
             targets.multisampling_view = multisampling_view;
             targets.stencil_view_multisample = stencil_view_multisample;
         }
+        self.recreate_space_effect();
     }
 
     /// Returns `true` if the renderer can be used to draw to.
@@ -980,7 +1019,7 @@ impl WgpuRenderer {
         } else {
             view
         };
-        let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut background_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Render Pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
@@ -1001,6 +1040,18 @@ impl WgpuRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some(space) = &renderer_targets.space_effect {
+            renderer_targets
+                .pipelines
+                .set_bindings(&mut background_pass);
+            space.render_space(
+                map.view(),
+                self.background,
+                &self.queue,
+                &mut background_pass,
+            );
+        }
+        drop(background_pass);
 
         let mut instance_buffers = self.instance_buffers.lock();
         self.render_map(
@@ -1125,6 +1176,16 @@ impl WgpuRenderer {
                 )
             });
         }
+        self.recreate_space_effect();
+    }
+
+    fn recreate_space_effect(&mut self) {
+        let Some(mut targets) = self.renderer_targets.take() else {
+            return;
+        };
+        targets.space_effect =
+            self.create_space_effect(targets.render_target.format(), &targets.pipelines);
+        self.renderer_targets = Some(targets);
     }
 
     fn draw_horizon(
@@ -1137,6 +1198,27 @@ impl WgpuRenderer {
         let Some(pipeline) = &renderer_targets.horizon_effect else {
             return;
         };
+
+        if let Some(space) = &renderer_targets.space_effect {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Atmosphere Render Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: texture_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer_targets.pipelines.set_bindings(&mut render_pass);
+            space.render_haze(view, &mut render_pass);
+        }
 
         {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1347,6 +1429,8 @@ impl<'a> WgpuCanvas<'a> {
             -map_view.rotation_z(),
         ))
         .to_homogeneous();
+        let globe = Globe::for_view(&map_view);
+        let [globe_center, globe_eye] = globe.uniform();
         renderer.queue.write_buffer(
             renderer_targets.pipelines.map_view_buffer(),
             0,
@@ -1358,7 +1442,14 @@ impl<'a> WgpuCanvas<'a> {
                     1.0 / renderer.size().height() as f32,
                 ],
                 resolution: map_view.resolution() as f32,
-                _padding: [0.0; 1],
+                globe_blend: globe.blend() as f32,
+                globe_proj: map_view
+                    .globe_to_scene_transform(&globe)?
+                    .cast::<f32>()
+                    .data
+                    .0,
+                globe_center,
+                globe_eye,
             }]),
         );
 
@@ -1550,7 +1641,13 @@ impl Canvas for WgpuCanvas<'_> {
         }
 
         let view = &self.map_view;
-        let Some(transform) = view.map_to_scene_transform() else {
+        let globe = Globe::for_view(view);
+        let transform = if globe.active() {
+            view.globe_to_scene_transform(&globe)
+        } else {
+            view.map_to_scene_transform()
+        };
+        let Some(transform) = transform else {
             // current view cannot be rendered to screen
             return false;
         };
@@ -1574,13 +1671,19 @@ impl Canvas for WgpuCanvas<'_> {
                     return None;
                 }
                 let offset = locked.segment_offset(view, *offset)?;
-                let projected_anchor = transform
-                    * Point4::new(
-                        locked.anchor_point[0] as f64 + offset.dx() as f64,
-                        locked.anchor_point[1] as f64 + offset.dy() as f64,
-                        locked.anchor_point[2] as f64,
-                        1.0,
-                    );
+                let mut anchor = [
+                    locked.anchor_point[0] as f64 + offset.dx() as f64,
+                    locked.anchor_point[1] as f64 + offset.dy() as f64,
+                    locked.anchor_point[2] as f64,
+                ];
+                if globe.active() {
+                    if globe.horizon(anchor[0], anchor[1]) < 0.0 {
+                        return None;
+                    }
+                    anchor = globe.project(anchor[0], anchor[1], anchor[2]);
+                }
+                let projected_anchor =
+                    transform * Point4::new(anchor[0], anchor[1], anchor[2], 1.0);
                 let normalaized = projected_anchor / projected_anchor.w.abs();
 
                 Some((locked, normalaized, offset, order))
@@ -2053,6 +2156,7 @@ impl WgpuPackedBundle {
                     .clone(),
                 &mesh.vertices,
                 &mesh.indices,
+                mesh.depth_test,
             );
             image_buffers.push(image);
         }
@@ -2144,10 +2248,7 @@ impl WgpuPackedBundle {
                 .iter()
                 .map(|image| {
                     image.vertex_buffer.size()
-                        + image
-                            .mesh_indices
-                            .as_ref()
-                            .map_or(0, |(buffer, _)| buffer.size())
+                        + image.mesh.as_ref().map_or(0, |mesh| mesh.indices.size())
                 })
                 .sum::<u64>(),
         );
@@ -2231,7 +2332,10 @@ struct ViewUniform {
     view_rotation: [[f32; 4]; 4],
     inv_screen_size: [f32; 2],
     resolution: f32,
-    _padding: [f32; 1],
+    globe_blend: f32,
+    globe_proj: [[f32; 4]; 4],
+    globe_center: [f32; 4],
+    globe_eye: [f32; 4],
 }
 
 impl PointInstance {

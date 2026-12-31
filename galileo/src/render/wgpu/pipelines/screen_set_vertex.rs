@@ -3,6 +3,7 @@ use std::mem::size_of;
 use wgpu::{BindGroupLayout, Device, RenderPass, RenderPipeline, TextureFormat};
 
 use crate::render::render_bundle::screen_set::ScreenSetVertex;
+use crate::render::wgpu::map_shader;
 use crate::render::wgpu::pipelines::{default_pipeline_descriptor, default_targets};
 use crate::render::wgpu::{DisplayInstance, WgpuVertexBuffers};
 
@@ -53,7 +54,7 @@ impl ScreenSetPipeline {
             Some(ScreenSetVertex::wgpu_desc()),
             Some(DisplayInstance::wgpu_desc()),
         ];
-        let shader = device.create_shader_module(wgpu::include_wgsl!("./shaders/screen_set.wgsl"));
+        let shader = device.create_shader_module(map_shader!("./shaders/screen_set.wgsl"));
 
         let targets = default_targets(format);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

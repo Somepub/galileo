@@ -9,6 +9,7 @@ use wgpu::{
 use crate::render::RenderOptions;
 use crate::render::render_bundle::world_set::ImageVertex;
 use crate::render::wgpu::WgpuTexture;
+use crate::render::wgpu::map_shader;
 use crate::render::wgpu::pipelines::default_targets;
 use crate::render::wgpu::{DisplayInstance, pipelines};
 
@@ -17,7 +18,13 @@ const INDICES: &[u16] = &[1, 0, 2, 1, 2, 3];
 pub struct WgpuImage {
     pub texture: Arc<WgpuTexture>,
     pub vertex_buffer: wgpu::Buffer,
-    pub mesh_indices: Option<(wgpu::Buffer, u32)>,
+    pub mesh: Option<WgpuMeshIndices>,
+}
+
+pub struct WgpuMeshIndices {
+    pub indices: wgpu::Buffer,
+    count: u32,
+    depth_test: bool,
 }
 
 pub struct ImagePipeline {
@@ -35,7 +42,7 @@ impl ImagePipeline {
         map_view_layout: &BindGroupLayout,
         texture_bind_group_layout: &BindGroupLayout,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("./shaders/image.wgsl"));
+        let shader = device.create_shader_module(map_shader!("./shaders/image.wgsl"));
         let buffers = [
             Some(ImageVertex::wgpu_desc()),
             Some(DisplayInstance::wgpu_desc()),
@@ -95,7 +102,7 @@ impl ImagePipeline {
         WgpuImage {
             texture,
             vertex_buffer,
-            mesh_indices: None,
+            mesh: None,
         }
     }
 
@@ -105,6 +112,7 @@ impl ImagePipeline {
         texture: Arc<WgpuTexture>,
         vertices: &[ImageVertex],
         indices: &[u32],
+        depth_test: bool,
     ) -> WgpuImage {
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Textured mesh vertices"),
@@ -119,7 +127,11 @@ impl ImagePipeline {
         WgpuImage {
             texture,
             vertex_buffer,
-            mesh_indices: Some((index_buffer, indices.len() as u32)),
+            mesh: Some(WgpuMeshIndices {
+                indices: index_buffer,
+                count: indices.len() as u32,
+                depth_test,
+            }),
         }
     }
 
@@ -130,7 +142,8 @@ impl ImagePipeline {
         render_options: RenderOptions,
         bundle_index: u32,
     ) {
-        let pipeline = match (buffers.mesh_indices.is_some(), render_options.antialias) {
+        let depth_test = buffers.mesh.as_ref().is_some_and(|mesh| mesh.depth_test);
+        let pipeline = match (depth_test, render_options.antialias) {
             (true, true) => &self.mesh_pipeline_antialias,
             (true, false) => &self.mesh_pipeline,
             (false, true) => &self.wgpu_pipeline_antialias,
@@ -141,9 +154,9 @@ impl ImagePipeline {
         let bind_group: &BindGroup = &buffers.texture.bind_group;
         render_pass.set_bind_group(1, bind_group, &[]);
         render_pass.set_vertex_buffer(0, buffers.vertex_buffer.slice(..));
-        if let Some((indices, count)) = &buffers.mesh_indices {
-            render_pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..*count, 0, bundle_index..(bundle_index + 1));
+        if let Some(mesh) = &buffers.mesh {
+            render_pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            render_pass.draw_indexed(0..mesh.count, 0, bundle_index..(bundle_index + 1));
         } else {
             render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             render_pass.draw_indexed(0..INDICES.len() as u32, 0, bundle_index..(bundle_index + 1));

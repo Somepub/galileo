@@ -2,7 +2,7 @@
 use galileo::decoded_image::DecodedImage;
 use galileo::layer::raster_tile_layer::RasterTileLayerBuilder;
 use galileo::layer::scene_layer::{
-    PoseFrame, PoseTrack, SceneLayer, SceneMode, SceneModel, ScenePose, TerrainGrid, TerrainTile,
+    PoseFrame, PoseTrack, SceneLayer, SceneModel, ScenePose, TerrainGrid, TerrainTile,
 };
 use galileo::{Color, MapBuilder};
 use galileo_egui::InitBuilder;
@@ -41,7 +41,6 @@ fn main() {
     if !online {
         scene.set_terrain(vec![TerrainTile::new(grid, Arc::new(image))]);
     }
-    scene.set_mode(SceneMode::Globe);
     let model = SceneModel::new(
         vec![
             [-120000., -120000., 0.],

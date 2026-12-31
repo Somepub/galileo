@@ -1,4 +1,3 @@
-use super::Globe;
 use std::sync::Arc;
 
 use galileo_types::cartesian::Size;
@@ -48,7 +47,6 @@ impl SceneModel {
         bundle: &mut RenderBundle,
         pose: ScenePose,
         flat: bool,
-        projection: Globe,
     ) -> Result<(), GalileoError> {
         let [roll, pitch, yaw] = if flat {
             [0.0, 0.0, pose.yaw]
@@ -62,7 +60,7 @@ impl SceneModel {
             .map(|v| {
                 let p = rotation * nalgebra::Vector3::new(v[0], v[1], v[2]);
                 ImageVertex {
-                    position: projection.project([
+                    position: [
                         (pose.position[0] + p.x) as f32,
                         (pose.position[1] + p.y) as f32,
                         if flat {
@@ -70,7 +68,7 @@ impl SceneModel {
                         } else {
                             (pose.position[2] + p.z) as f32
                         },
-                    ]),
+                    ],
                     opacity: 1.0,
                     tex_coords: [0.5, 0.5],
                     offset: [0.0; 2],

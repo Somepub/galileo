@@ -1,4 +1,3 @@
-use super::Globe;
 use std::sync::Arc;
 
 use galileo_types::cartesian::Rect;
@@ -189,14 +188,14 @@ impl TerrainGrid {
         closest
     }
 
-    fn vertices(&self, flat: bool, projection: Globe, region: [f32; 4]) -> Vec<ImageVertex> {
+    fn vertices(&self, flat: bool, region: [f32; 4]) -> Vec<ImageVertex> {
         let mut vertices = Vec::with_capacity(self.heights.len());
         for row in 0..self.rows {
             for col in 0..self.columns {
                 let u = col as f64 / (self.columns - 1) as f64;
                 let v = row as f64 / (self.rows - 1) as f64;
                 vertices.push(ImageVertex {
-                    position: projection.project([
+                    position: [
                         (self.bounds.x_min() + u * self.bounds.width()) as f32,
                         (self.bounds.y_max() - v * self.bounds.height()) as f32,
                         if flat {
@@ -204,7 +203,7 @@ impl TerrainGrid {
                         } else {
                             self.heights[row * self.columns + col]
                         },
-                    ]),
+                    ],
                     opacity: 1.0,
                     tex_coords: [
                         region[0] + u as f32 * (region[2] - region[0]),
@@ -231,12 +230,7 @@ impl TerrainGrid {
         indices
     }
 
-    fn add_skirt(
-        &self,
-        vertices: &mut Vec<ImageVertex>,
-        indices: &mut Vec<u32>,
-        projection: Globe,
-    ) {
+    fn add_skirt(&self, vertices: &mut Vec<ImageVertex>, indices: &mut Vec<u32>) {
         let perimeter: Vec<_> = (0..self.columns)
             .chain((1..self.rows).map(|row| row * self.columns + self.columns - 1))
             .chain(
@@ -252,13 +246,13 @@ impl TerrainGrid {
             let row = index / self.columns;
             let col = index % self.columns;
             let mut vertex = vertices[index];
-            vertex.position = projection.project([
+            vertex.position = [
                 (self.bounds.x_min() + col as f64 / (self.columns - 1) as f64 * self.bounds.width())
                     as f32,
                 (self.bounds.y_max() - row as f64 / (self.rows - 1) as f64 * self.bounds.height())
                     as f32,
                 self.heights[index] - depth,
-            ]);
+            ];
             vertices.push(vertex);
         }
         for i in 0..perimeter.len() {
@@ -309,16 +303,11 @@ impl TerrainTile {
         &self.grid
     }
 
-    pub(super) fn append(
-        &self,
-        bundle: &mut RenderBundle,
-        flat: bool,
-        projection: Globe,
-    ) -> Result<(), GalileoError> {
-        let mut vertices = self.grid.vertices(flat, projection, self.region);
+    pub(super) fn append(&self, bundle: &mut RenderBundle, flat: bool) -> Result<(), GalileoError> {
+        let mut vertices = self.grid.vertices(flat, self.region);
         let mut indices = self.grid.indices();
         if !flat {
-            self.grid.add_skirt(&mut vertices, &mut indices, projection);
+            self.grid.add_skirt(&mut vertices, &mut indices);
         }
         bundle.add_image_mesh(self.texture.clone(), vertices, indices)
     }
@@ -326,7 +315,7 @@ impl TerrainTile {
 
 #[cfg(test)]
 mod tests {
-    use super::{Globe, Rect, TerrainGrid, TerrainTile};
+    use super::{Rect, TerrainGrid, TerrainTile};
     use crate::decoded_image::DecodedImage;
     use galileo_types::cartesian::Size;
     use std::sync::Arc;
@@ -390,9 +379,9 @@ mod tests {
         let tile = TerrainTile::new(grid.clone(), Arc::new(image))
             .with_texture_region([0.25, 0.5, 0.5, 0.75])
             .unwrap();
-        let mut vertices = grid.vertices(false, Globe::default(), tile.region);
+        let mut vertices = grid.vertices(false, tile.region);
         let mut indices = grid.indices();
-        grid.add_skirt(&mut vertices, &mut indices, Globe::default());
+        grid.add_skirt(&mut vertices, &mut indices);
         assert_eq!(vertices.len(), 8);
         assert_eq!(indices.len(), 30);
         assert_eq!(vertices[4].tex_coords, vertices[0].tex_coords);

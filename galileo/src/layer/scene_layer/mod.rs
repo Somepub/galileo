@@ -3,7 +3,7 @@
 //! Coordinates and heights must use the layer's projected CRS and map units.
 //! Camera tilt is controlled separately through [`MapView`].
 
-pub(crate) mod globe;
+#[cfg(feature = "scene-3d")]
 mod gltf;
 mod model;
 mod surface;
@@ -11,7 +11,6 @@ mod terrain;
 #[cfg(test)]
 mod upload_tests;
 
-use globe::Globe;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -27,6 +26,7 @@ use crate::render::render_bundle::RenderBundle;
 use crate::render::{BundleToDraw, Canvas, PackedBundle, RenderOptions};
 use crate::view::MapView;
 
+#[cfg(feature = "scene-3d")]
 pub use gltf::load_gltf;
 pub use model::{PoseFrame, PoseTrack, SceneModel, ScenePose};
 pub use surface::TerrainSurface;
@@ -41,8 +41,6 @@ pub enum SceneMode {
     /// Render terrain and models at their supplied elevations.
     #[default]
     Terrain,
-    /// Curve Web Mercator meshes into a globe at world scale.
-    Globe,
 }
 
 struct Instance {
@@ -55,7 +53,6 @@ struct SceneState {
     surface: Option<Arc<TerrainSurface>>,
     models: BTreeMap<u64, Instance>,
     mode: SceneMode,
-    projection: Globe,
     terrain_cache: Option<Box<dyn PackedBundle>>,
     model_cache: BTreeMap<u64, Box<dyn PackedBundle>>,
     hidden: BTreeSet<u64>,
@@ -84,7 +81,6 @@ impl SceneLayer {
                 surface: None,
                 models: BTreeMap::new(),
                 mode: SceneMode::Terrain,
-                projection: Globe::default(),
                 terrain_cache: None,
                 model_cache: BTreeMap::new(),
                 hidden: BTreeSet::new(),
@@ -251,19 +247,6 @@ impl UploadBudget {
 }
 
 impl SceneState {
-    fn update_projection(&mut self, view: &MapView) {
-        let projection = if self.mode == SceneMode::Globe {
-            Globe::for_view(view)
-        } else {
-            Globe::default()
-        };
-        if self.projection != projection {
-            self.projection = projection;
-            self.terrain_cache = None;
-            self.model_cache.clear();
-        }
-    }
-
     fn upload_terrain(
         &mut self,
         view: &MapView,
@@ -278,9 +261,7 @@ impl SceneState {
         }
         let mut bundle = RenderBundle::new(view.dpi_scale_factor());
         for tile in &self.tiles {
-            if let Err(error) =
-                tile.append(&mut bundle, self.mode == SceneMode::Flat, self.projection)
-            {
+            if let Err(error) = tile.append(&mut bundle, self.mode == SceneMode::Flat) {
                 log::warn!("Failed to build terrain mesh: {error}");
                 return false;
             }
@@ -307,12 +288,11 @@ impl SceneState {
             }
             let instance = &self.models[&id];
             let mut bundle = RenderBundle::new(view.dpi_scale_factor());
-            if let Err(error) = instance.model.append(
-                &mut bundle,
-                instance.pose,
-                self.mode == SceneMode::Flat,
-                self.projection,
-            ) {
+            if let Err(error) =
+                instance
+                    .model
+                    .append(&mut bundle, instance.pose, self.mode == SceneMode::Flat)
+            {
                 log::warn!("Failed to build scene model: {error}");
                 continue;
             }
@@ -343,7 +323,6 @@ impl SceneLayer {
         let mut budget = UploadBudget::new();
         let mut pending = false;
         for (_, state) in &mut states {
-            state.update_projection(view);
             pending |= state.upload_terrain(view, canvas, &mut budget);
         }
         for (_, state) in &mut states {

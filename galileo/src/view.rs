@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::globe::{self, Globe};
 use crate::layer::scene_layer::TerrainSurface;
 use galileo_types::cartesian::{
     CartesianPoint2d, CartesianPoint3d, Point2, Point3, Rect, Size, Vector2, Vector3,
@@ -9,7 +10,7 @@ use galileo_types::geo::{Crs, GeoPoint};
 use nalgebra::{Matrix4, OMatrix, Perspective3, Rotation3, Scale3, Translation3, U4};
 
 /// Controls the map projection and camera mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum MapDimension {
     /// Switch between the flat map and globe with zoom.
     #[default]
@@ -103,7 +104,12 @@ impl MapView {
     }
 
     /// Returns a view using the selected map dimension.
+    ///
+    /// Without the `scene-3d` feature the view stays flat whichever dimension is selected.
     pub fn with_dimension(&self, dimension: MapDimension) -> Self {
+        if !cfg!(feature = "scene-3d") {
+            return self.clone();
+        }
         Self {
             dimension,
             rotation_x: if dimension == MapDimension::TwoD {
@@ -204,6 +210,11 @@ impl MapView {
         self.resolution * self.dpi_scale_factor as f64
     }
 
+    /// Map units per unit of the view size at the center of the flat map.
+    pub(crate) fn pixel_size(&self) -> f64 {
+        self.resolution
+    }
+
     /// Creates a new view, same as the current one, but with the given resolution.
     pub fn with_resolution(&self, resolution: f64) -> Self {
         Self {
@@ -231,6 +242,19 @@ impl MapView {
 
     /// Returns bounding rectangle of the view (in projected coordinates).
     pub fn get_bbox(&self) -> Option<Rect> {
+        let globe = Globe::for_view(self);
+        if !globe.active() {
+            return self.get_flat_bbox();
+        }
+        let bounds = globe.visible_bounds();
+        if globe.blend() < 1.0 {
+            // The map is only partially bent, so it may reach further than the sphere.
+            return Some(bounds.merge(self.get_flat_bbox()?));
+        }
+        Some(bounds)
+    }
+
+    fn get_flat_bbox(&self) -> Option<Rect> {
         let points = [
             Point2::new(0.0, 0.0),
             Point2::new(self.size.width(), 0.0),
@@ -249,7 +273,7 @@ impl MapView {
 
         if let Some(points) = points
             .into_iter()
-            .map(|p| self.screen_to_map(p))
+            .map(|p| self.screen_to_flat_map(p))
             .collect::<Option<Vec<Point2<f64>>>>()
         {
             let bbox = Rect::from_points(points)?;
@@ -269,6 +293,11 @@ impl MapView {
         let y = (position.y() / self.resolution).round() * self.resolution;
         let z = (position.z() / self.resolution).round() * self.resolution;
         let translate = Translation3::new(-x, -y, -z).to_homogeneous();
+        Some(self.camera_transform(&Globe::for_view(self)) * translate)
+    }
+
+    /// Transforms coordinates relative to the center of the view.
+    fn camera_transform(&self, globe: &Globe) -> Matrix4<f64> {
         let rotation_x =
             Rotation3::new(nalgebra::Vector3::new(-self.rotation_x, 0.0, 0.0)).to_homogeneous();
         let rotation_z =
@@ -282,18 +311,29 @@ impl MapView {
         .to_homogeneous();
 
         let translate_z = Translation3::new(0.0, 0.0, -self.size.height() / 2.0).to_homogeneous();
-        let perspective = self.perspective();
-        Some(perspective * translate_z * scale * rotation_x * rotation_z * translate)
-    }
-
-    fn perspective(&self) -> Matrix4<f64> {
-        Perspective3::new(
+        let mut far = self.size.height();
+        if globe.active() {
+            far = globe.far_plane(far);
+        }
+        let perspective = Perspective3::new(
             self.size.width() / self.size.height(),
             std::f64::consts::PI / 2.0,
             10.0,
-            self.size.height(),
+            far,
         )
-        .to_homogeneous()
+        .to_homogeneous();
+        perspective * translate_z * scale * rotation_x * rotation_z
+    }
+
+    /// Transforms coordinates given by [`Globe::project`] to scene coordinates.
+    pub(crate) fn globe_to_scene_transform(&self, globe: &Globe) -> Option<Matrix4<f64>> {
+        if self.size.is_zero() {
+            return None;
+        }
+        let elevation = self.projected_position?.z();
+        let scale = Scale3::new(1.0, 1.0, 0.5).to_homogeneous();
+        let translate = Translation3::new(0.0, 0.0, -elevation).to_homogeneous();
+        Some(scale * self.camera_transform(globe) * translate)
     }
 
     /// Returns transformation matrix that transforms map coordinates to scene coordinates.
@@ -326,26 +366,60 @@ impl MapView {
     }
 
     /// Projects a map position at an elevation in projected map units.
+    ///
+    /// Returns `None` if the position is behind the camera, on the far side of the globe or hidden by the sky of a
+    /// tilted map.
     pub fn map_to_screen_at_elevation(&self, map_pos: Point2, elevation: f64) -> Option<Point2> {
+        let globe = Globe::for_view(self);
+        if globe.active() && globe.horizon(map_pos.x(), map_pos.y()) < 0.0 {
+            return None;
+        }
+        // The sky fades out while the map bends to a globe.
+        if globe.blend() < 0.4 && self.is_beyond_sky(map_pos) {
+            return None;
+        }
+        self.project_to_screen(map_pos, elevation)
+    }
+
+    /// Distance from the center of the view, in map units, at which the sky of a tilted map starts.
+    pub(crate) fn sky_distance(&self) -> f64 {
+        self.size.half_width().min(self.size.half_height()) * self.resolution() * self.horizon_k()
+    }
+
+    fn is_beyond_sky(&self, map_pos: Point2) -> bool {
+        self.rotation_x != 0.0
+            && self.projected_position.is_some_and(|center| {
+                (map_pos.x() - center.x()).hypot(map_pos.y() - center.y()) > self.sky_distance()
+            })
+    }
+
+    /// Same as [`Self::map_to_screen_at_elevation`], but includes positions hidden behind the globe.
+    pub(crate) fn project_to_screen(&self, map_pos: Point2, elevation: f64) -> Option<Point2> {
         if !elevation.is_finite() {
             return None;
         }
-        let globe = crate::layer::scene_layer::globe::Globe::for_view(self);
-        let point = if globe.active() {
-            let [x, y, z] =
-                globe.project([map_pos.x() as f32, map_pos.y() as f32, elevation as f32]);
-            nalgebra::Point3::new(x as f64, y as f64, z as f64)
+        let globe = Globe::for_view(self);
+        if globe.active() {
+            let position = globe.project(map_pos.x(), map_pos.y(), elevation);
+            self.scene_to_screen(&self.globe_to_scene_transform(&globe)?, position)
         } else {
-            nalgebra::Point3::new(map_pos.x(), map_pos.y(), elevation)
-        };
-        let scene = self.map_to_scene_transform()? * point.to_homogeneous();
+            let position = [map_pos.x(), map_pos.y(), elevation];
+            self.scene_to_screen(&self.map_to_scene_transform()?, position)
+        }
+    }
+
+    pub(crate) fn scene_to_screen(
+        &self,
+        transform: &Matrix4<f64>,
+        [x, y, z]: [f64; 3],
+    ) -> Option<Point2> {
+        let scene = transform * nalgebra::Vector4::new(x, y, z, 1.0);
         if scene.w <= 0.0 {
             return None;
         }
-        let scene = scene.unscale(scene.w);
         Some(Point2::new(
-            (scene.x + 1.0) * self.size.width() / 2.0,
-            (1.0 - scene.y) * self.size.height() / 2.0,
+            (scene.x / scene.w + 1.0) * self.size.width() / 2.0,
+            (1.0 - scene.y / scene.w) * self.size.height() / 2.0,
         ))
     }
 
@@ -474,9 +548,7 @@ impl MapView {
         surface: &TerrainSurface,
     ) -> Option<Point2> {
         let plane = self.screen_to_plane(screen);
-        if self.dimension != MapDimension::ThreeD
-            || crate::layer::scene_layer::globe::Globe::for_view(self).active()
-        {
+        if self.dimension != MapDimension::ThreeD || Globe::for_view(self).active() {
             return plane;
         }
         let Some((min, max)) = surface.height_range() else {
@@ -495,37 +567,39 @@ impl MapView {
     }
 
     fn screen_to_plane(&self, px_position: Point2) -> Option<Point2> {
-        let globe = crate::layer::scene_layer::globe::Globe::for_view(self);
-        let mut point = self.screen_to_flat_map(px_position)?;
+        let globe = Globe::for_view(self);
         if !globe.active() {
-            return Some(point);
+            return self.screen_to_flat_map(px_position);
         }
-        let step = (self.resolution * 0.5).max(10.0);
-        const LIMIT: f64 = 20_037_508.343;
+        let sphere = globe.pick(px_position);
+        if globe.blend() == 1.0 {
+            return sphere;
+        }
+        // The map is between a plane and a sphere, so the exact position has to be searched for.
+        let mut point = sphere.or_else(|| self.screen_to_flat_map(px_position))?;
+        let step = self.resolution * 0.5;
+        let limit = self.resolution * self.size.height();
         for _ in 0..16 {
-            point = Point2::new(point.x(), point.y().clamp(-LIMIT, LIMIT));
-            let screen = self.map_to_screen_at_elevation(point, 0.0)?;
+            let screen = self.project_to_screen(point, 0.0)?;
             let dx = px_position.x() - screen.x();
             let dy = px_position.y() - screen.y();
-            if dx.hypot(dy) < 0.25 {
-                return Some(point);
+            if dx.hypot(dy) < 0.01 {
+                return (globe.horizon(point.x(), point.y()) >= 0.0)
+                    .then(|| Point2::new(globe::wrap_x(point.x()), point.y()));
             }
-            let sx =
-                self.map_to_screen_at_elevation(Point2::new(point.x() + step, point.y()), 0.0)?;
-            let sy =
-                self.map_to_screen_at_elevation(Point2::new(point.x(), point.y() + step), 0.0)?;
+            let sx = self.project_to_screen(Point2::new(point.x() + step, point.y()), 0.0)?;
+            let sy = self.project_to_screen(Point2::new(point.x(), point.y() + step), 0.0)?;
             let a = (sx.x() - screen.x()) / step;
             let b = (sy.x() - screen.x()) / step;
             let c = (sx.y() - screen.y()) / step;
             let d = (sy.y() - screen.y()) / step;
             let det = a * d - b * c;
-            if !det.is_finite() || det.abs() < 1e-16 {
+            if !det.is_finite() || det == 0.0 {
                 return None;
             }
-            let limit = self.resolution * 100.0;
             let x = point.x() + ((d * dx - b * dy) / det).clamp(-limit, limit);
             let y = point.y() + ((a * dy - c * dx) / det).clamp(-limit, limit);
-            point = Point2::new(x, y);
+            point = Point2::new(x, y.clamp(-globe::HALF_WORLD, globe::HALF_WORLD));
         }
         None
     }
@@ -578,6 +652,22 @@ impl MapView {
     /// Creates a new view, same as the current one, but translated so that point `from` on the current view becomes
     /// the point `to` in the new view.
     pub fn translate_by_pixels(&self, from: Point2, to: Point2) -> Self {
+        let globe = Globe::for_view(self);
+        if globe.active() {
+            let (dx, dy) = (to.x() - from.x(), to.y() - from.y());
+            if let Some(grabbed) = self.screen_to_plane(from) {
+                let moved = self.with_point_at(grabbed, to);
+                let follows = moved
+                    .map_to_screen_at_elevation(grabbed, 0.0)
+                    .is_some_and(|screen| (screen.x() - to.x()).hypot(screen.y() - to.y()) < 1.0);
+                // Close to the edge or behind a pole a small drag may turn the globe around.
+                if follows && self.center_shift(&globe, &moved) < 4.0 * dx.hypot(dy) {
+                    return moved;
+                }
+            }
+            // Dragging the space around the globe spins it too.
+            return self.rotate_globe(&globe, dx, dy);
+        }
         let Some(from_projected) = self.screen_to_map(from) else {
             return self.clone();
         };
@@ -612,9 +702,113 @@ impl MapView {
         }
     }
 
+    /// Moves the globe so that the map position `point` is displayed as close as possible to the screen position
+    /// `target`.
+    fn with_point_at(&self, point: Point2, target: Point2) -> Self {
+        const MAX_ITERATIONS: usize = 16;
+        const PRECISION: f64 = 0.05;
+        /// Rotation used to find out how the point moves on the screen, in pixels.
+        const PROBE: f64 = 0.1;
+
+        let offset = |view: &Self| {
+            let screen = view.map_to_screen_at_elevation(point, 0.0)?;
+            Some((target.x() - screen.x(), target.y() - screen.y()))
+        };
+        let mut view = self.clone();
+        let Some((mut dx, mut dy)) = offset(&view) else {
+            return view;
+        };
+        let mut damping = 1.0;
+        for _ in 0..MAX_ITERATIONS {
+            let globe = Globe::for_view(&view);
+            if dx.hypot(dy) < PRECISION {
+                break;
+            }
+            if !globe.active() {
+                let Some(current) = view.screen_to_flat_map(target) else {
+                    break;
+                };
+                return view.translate(Vector2::new(
+                    globe::wrap_x(current.x() - point.x()),
+                    current.y() - point.y(),
+                ));
+            }
+            // The same rotation moves points in different directions, depending on their distance to the center and
+            // to the poles.
+            let Some((right, down)) = offset(&view.rotate_globe(&globe, PROBE, 0.0))
+                .zip(offset(&view.rotate_globe(&globe, 0.0, PROBE)))
+            else {
+                break;
+            };
+            let (a, b) = ((dx - right.0) / PROBE, (dx - down.0) / PROBE);
+            let (c, d) = ((dy - right.1) / PROBE, (dy - down.1) / PROBE);
+            let det = a * d - b * c;
+            if !det.is_finite() || det.abs() < 1e-6 {
+                break;
+            }
+            let candidate = view.rotate_globe(
+                &globe,
+                (d * dx - b * dy) / det * damping,
+                (a * dy - c * dx) / det * damping,
+            );
+            match offset(&candidate) {
+                Some((x, y)) if x.hypot(y) < dx.hypot(dy) => {
+                    view = candidate;
+                    (dx, dy) = (x, y);
+                    damping = 1.0;
+                }
+                _ => damping *= 0.5,
+            }
+        }
+        view
+    }
+
+    /// Distance in pixels between the centers of the two views, measured on the surface of the globe.
+    fn center_shift(&self, globe: &Globe, other: &Self) -> f64 {
+        let Some((from, to)) = self.projected_position.zip(other.projected_position) else {
+            return 0.0;
+        };
+        globe::wrap_x(to.x() - from.x()).hypot(to.y() - from.y()) * globe.center_scale()
+            / self.resolution
+    }
+
+    /// Rotates the globe so that its surface at the center of the view moves by the given number of pixels.
+    fn rotate_globe(&self, globe: &Globe, dx: f64, dy: f64) -> Self {
+        let Some(position) = self.projected_position else {
+            return self.clone();
+        };
+        let limit = self.size.height() / 2.0;
+        let dy = dy / self.rotation_x.cos().max(0.2);
+        let units = self.resolution / globe.center_scale();
+        let moved = Rotation3::new(nalgebra::Vector3::new(0.0, 0.0, -self.rotation_z))
+            * nalgebra::Vector3::new(dx.clamp(-limit, limit), -dy.clamp(-limit, limit), 0.0)
+            * units;
+        // The poles of the projection are infinitely far away.
+        let max_y = globe::HALF_WORLD * 0.999;
+        Self {
+            projected_position: Some(Point3::new(
+                globe::wrap_x(position.x() - moved.x),
+                (position.y() - moved.y).clamp(-max_y, max_y),
+                position.z(),
+            )),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn zoom(&self, zoom: f64, base_point: Point2) -> Self {
-        let base_point = self.screen_to_map(base_point);
         let resolution = self.resolution * zoom;
+        let zoomed = Self {
+            resolution,
+            ..self.clone()
+        };
+        let target = base_point;
+        let base_point = self.screen_to_map(base_point);
+        if Globe::for_view(self).active() || Globe::for_view(&zoomed).active() {
+            return match base_point {
+                Some(base_point) => zoomed.with_point_at(base_point, target),
+                None => zoomed,
+            };
+        }
 
         let new_position = base_point.and_then(|base_point| {
             self.projected_position.map(|position| {
@@ -632,12 +826,22 @@ impl MapView {
     }
 
     pub(crate) fn interpolate(&self, target: &MapView, k: f64) -> Self {
-        let Some(source_position) = self.projected_position else {
+        let Some(mut source_position) = self.projected_position else {
             return self.clone();
         };
         let Some(target_position) = target.projected_position else {
             return self.clone();
         };
+
+        let dx = target_position.x() - source_position.x();
+        if dx.abs() > globe::HALF_WORLD && Globe::for_view(self).active() {
+            // Take the short way over the date line.
+            source_position = Point3::new(
+                source_position.x() + 2.0 * globe::HALF_WORLD * dx.signum(),
+                source_position.y(),
+                source_position.z(),
+            );
+        }
 
         let projected_position = source_position + (target_position - source_position) * k;
         Self {

@@ -1,11 +1,14 @@
 //! Tile schema definition.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use either::Either;
 use galileo_types::cartesian::{CartesianPoint2d, Point2, Rect};
 use serde::{Deserialize, Serialize};
 
 use super::tile_index::WrappingTileIndex;
+use crate::globe::{self, Globe};
 use crate::view::MapView;
 
 const RESOLUTION_TOLERANCE: f64 = 0.01;
@@ -162,7 +165,84 @@ impl TileSchema {
         let resolution = view.resolution() / dpi;
         let bounding_box = view.get_bbox()?;
 
-        self.iter_tiles_over_bbox(resolution, bounding_box)
+        let globe = Globe::for_view(view);
+        if globe.active() {
+            return Some(Either::Left(
+                self.globe_tiles(view, &globe, resolution, bounding_box)?
+                    .into_iter(),
+            ));
+        }
+
+        Some(Either::Right(
+            self.iter_tiles_over_bbox(resolution, bounding_box)?,
+        ))
+    }
+
+    /// Tiles covering the visible part of the globe. Every tile is returned once.
+    fn globe_tiles(
+        &self,
+        view: &MapView,
+        globe: &Globe,
+        resolution: f64,
+        bounding_box: Rect,
+    ) -> Option<Vec<WrappingTileIndex>> {
+        let resolution = resolution / globe.max_scale(bounding_box);
+        const BLOCKS_PER_WORLD: u32 = 16;
+
+        let mut tiles: Vec<_> = self
+            .iter_tiles_over_bbox(resolution, bounding_box)?
+            .map(|index| WrappingTileIndex::new(index.x, index.y, index.z))
+            .collect();
+        tiles.sort_unstable_by_key(|index| (index.y, index.x));
+        tiles.dedup();
+        let visible = globe::visibility_check(view, globe)?;
+        // Most of the candidates are far out of sight, so they are rejected in blocks.
+        let world_tiles = tiles
+            .first()
+            .and_then(|index| Some(self.world_bounds.width() / self.tile_bbox(*index)?.width()));
+        let block_size = (world_tiles? / f64::from(BLOCKS_PER_WORLD)) as i32;
+        if block_size > 1 {
+            let mut blocks = HashMap::new();
+            tiles.retain(|index| {
+                let block = (
+                    index.x.div_euclid(block_size) * block_size,
+                    index.y.div_euclid(block_size) * block_size,
+                );
+                *blocks.entry(block).or_insert_with(|| {
+                    let last = block_size - 1;
+                    let first = WrappingTileIndex::new(block.0, block.1, index.z);
+                    let last = WrappingTileIndex::new(block.0 + last, block.1 + last, index.z);
+                    self.tile_bbox(first)
+                        .zip(self.tile_bbox(last))
+                        .is_some_and(|(first, last)| visible(first.merge(last)))
+                })
+            });
+        }
+        tiles.retain(|index| self.tile_bbox(*index).is_some_and(&visible));
+        Some(tiles)
+    }
+
+    /// Tiles of the level `z` which contain the centers of the given tiles.
+    fn parent_tiles(
+        &self,
+        tiles: Vec<WrappingTileIndex>,
+        z: u32,
+    ) -> Option<Vec<WrappingTileIndex>> {
+        let resolution = self.lod_resolution(z)?;
+        let mut parents: Vec<_> = tiles
+            .into_iter()
+            .filter_map(|index| {
+                let center = self.tile_bbox(index)?.center();
+                Some(WrappingTileIndex::new(
+                    (self.x_adj(center.x()) / resolution / self.tile_width as f64).floor() as i32,
+                    (self.y_adj(center.y()) / resolution / self.tile_height as f64).floor() as i32,
+                    z,
+                ))
+            })
+            .collect();
+        parents.sort_unstable_by_key(|index| (index.y, index.x));
+        parents.dedup();
+        Some(parents)
     }
 
     /// Returns the bounding rectangle of the given tile index, if the index is valid.
@@ -189,16 +269,25 @@ impl TileSchema {
         ))
     }
 
-    // Returns an iterator over the tiles that are visible at the given z-level.
+    // Returns an iterator over the tiles that are visible at the given z-level, which must not be more detailed than
+    // the level selected by `iter_tiles`.
     pub(crate) fn iter_tiles_at_z(
         &self,
         view: &MapView,
         z: u32,
     ) -> Option<impl Iterator<Item = WrappingTileIndex>> {
+        let globe = Globe::for_view(view);
+        if globe.active() {
+            let tiles = self.iter_tiles(view)?.collect();
+            return Some(Either::Left(self.parent_tiles(tiles, z)?.into_iter()));
+        }
+
         let resolution = self.lod_resolution(z)?;
         let bounding_box = view.get_bbox()?;
 
-        self.iter_tiles_over_bbox(resolution, bounding_box)
+        Some(Either::Right(
+            self.iter_tiles_over_bbox(resolution, bounding_box)?,
+        ))
     }
 
     /// Select a level of detail for the given resolution.

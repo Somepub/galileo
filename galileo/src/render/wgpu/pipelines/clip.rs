@@ -5,6 +5,7 @@ use wgpu::{
 
 use crate::render::RenderOptions;
 use crate::render::render_bundle::world_set::PolyVertex;
+use crate::render::wgpu::map_shader;
 use crate::render::wgpu::pipelines::{default_pipeline_descriptor, default_targets};
 use crate::render::wgpu::{DEPTH_FORMAT, DisplayInstance, WgpuVertexBuffers};
 
@@ -26,7 +27,7 @@ impl ClipPipeline {
             Some(PolyVertex::wgpu_desc()),
             Some(DisplayInstance::wgpu_desc()),
         ];
-        let shader = device.create_shader_module(wgpu::include_wgsl!("./shaders/map_ref.wgsl"));
+        let shader = device.create_shader_module(map_shader!("./shaders/map_ref.wgsl"));
 
         let clip_stencil_state = StencilFaceState {
             compare: CompareFunction::Never,

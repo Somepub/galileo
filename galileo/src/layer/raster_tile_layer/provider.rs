@@ -704,7 +704,7 @@ impl RasterTileProvider {
                 ImagePaint { opacity: 255 },
             );
             let started = Instant::now();
-            let packed = canvas.pack_bundle(&bundle);
+            let packed = canvas.pack_bundle(&bundle.for_globe());
             super::log_slow_tile_stage("gpu_pack", started.elapsed(), TileIndex::from(*index));
 
             let tiles = self.tile_cache.lock();

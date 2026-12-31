@@ -1,15 +1,5 @@
 // Vertex shader
 
-struct ViewUniform {
-    view_proj: mat4x4<f32>,
-    view_rotation: mat4x4<f32>,
-    inv_screen_size: vec2<f32>,
-    resolution: f32,
-}
-
-@group(0) @binding(0)
-var<uniform> transform: ViewUniform;
-
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) opacity: f32,
@@ -23,6 +13,7 @@ struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(1) tex_coord: vec2<f32>,
     @location(2) opacity: f32,
+    @location(3) horizon: f32,
 };
 
 @vertex
@@ -32,7 +23,9 @@ fn vs_main(
     var out: VertexOutput;
     out.tex_coord = model.tex_coord;
 
-    var point_position = transform.view_proj * vec4<f32>(model.position + model.bundle_offset, 1.0);
+    let projected = project_map(model.position + model.bundle_offset, vec2<f32>(0.0));
+    let point_position = projected.clip;
+    out.horizon = projected.horizon;
     var vertex_delta = vec4<f32>(model.offset * transform.inv_screen_size * point_position[3] * 2.0, 0.0, 0.0);
 
     out.clip_position = point_position + vertex_delta;
@@ -52,7 +45,7 @@ var s_diffuse: sampler;
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var color = textureSample(t_diffuse, s_diffuse, in.tex_coord);
-    color[3] = color[3] * in.opacity;
+    color[3] = color[3] * in.opacity * horizon_alpha(in.horizon);
 
     if color[3] == 0.0 {
         discard;

@@ -2,6 +2,7 @@ use wgpu::{BindGroupLayout, Device, RenderPass, RenderPipeline, TextureFormat};
 
 use crate::render::RenderOptions;
 use crate::render::render_bundle::world_set::PolyVertex;
+use crate::render::wgpu::map_shader;
 use crate::render::wgpu::pipelines::default_targets;
 use crate::render::wgpu::{DisplayInstance, WgpuVertexBuffers, pipelines};
 
@@ -20,7 +21,7 @@ impl MapRefPipeline {
             Some(PolyVertex::wgpu_desc()),
             Some(DisplayInstance::wgpu_desc()),
         ];
-        let shader = device.create_shader_module(wgpu::include_wgsl!("./shaders/map_ref.wgsl"));
+        let shader = device.create_shader_module(map_shader!("./shaders/map_ref.wgsl"));
 
         let targets = default_targets(format);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

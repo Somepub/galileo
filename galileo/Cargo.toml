@@ -12,11 +12,13 @@ readme = "../README.md"
 exclude = ["examples"]
 
 [features]
-default = ["wgpu", "winit", "_tests", "rustybuzz", "image"]
+default = ["wgpu", "winit", "_tests", "rustybuzz", "image", "scene-3d"]
 wgpu = ["dep:wgpu", "raw-window-handle"]
 geojson = ["dep:geojson", "galileo-types/geojson"]
 rustybuzz = ["dep:rustybuzz"]
 image = ["dep:image"]
+# Globe at world scale, tilted 3D scenes with terrain, and glTF models. Without it the map is always flat.
+scene-3d = ["dep:gltf"]
 fontconfig-dlopen = ["font-kit/source-fontconfig-dlopen"]
 reqwest-default-tls = ["reqwest/default-tls"]
 
@@ -34,7 +36,7 @@ chumsky = { workspace = true }
 either = { workspace = true }
 futures-intrusive = { workspace = true }
 futures = { workspace = true }
-gltf = { version = "1.4", default-features = false, features = ["utils"] }
+gltf = { version = "1.4", default-features = false, features = ["utils"], optional = true }
 galileo-mvt = { workspace = true }
 galileo-types = { workspace = true }
 geojson = { workspace = true, optional = true }

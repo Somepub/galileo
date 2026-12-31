@@ -81,6 +81,7 @@
 //! * [`controls`](control) that actually change state of the map or layers based on the user input.
 
 pub(crate) mod async_runtime;
+pub(crate) mod globe;
 /// Target-independent marker traits for values that can cross thread boundaries.
 pub mod maybe_sync {
     #[cfg(not(target_arch = "wasm32"))]

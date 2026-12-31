@@ -230,7 +230,7 @@ impl VectorTileProvider {
                 if packed_this_frame >= MAX_TILE_PACKS_PER_FRAME {
                     return true;
                 }
-                let packed = canvas.pack_bundle(&tile);
+                let packed = canvas.pack_bundle(&tile.for_globe());
                 if let Some(mut store) = self.tiles.try_write() {
                     store.store_tile(
                         *index,
@@ -238,7 +238,7 @@ impl VectorTileProvider {
                         mvt_tile,
                         PreparedTileState::Packed {
                             packed: packed.into(),
-                            source: tile,
+                            source: cfg!(feature = "scene-3d").then_some(tile),
                         },
                     );
                     packed_this_frame += 1;

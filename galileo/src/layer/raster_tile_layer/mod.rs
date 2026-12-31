@@ -11,15 +11,13 @@ use provider::{RasterTileProvider, TileLoadRequest};
 use web_time::Duration;
 
 use super::Layer;
-use super::scene_layer::globe::Globe;
 use super::tiles::{TileBundleSource, TilesContainer};
 use crate::async_runtime;
 use crate::decoded_image::DecodedImage;
 use crate::error::GalileoError;
 use crate::layer::attribution::Attribution;
 use crate::messenger::Messenger;
-use crate::render::render_bundle::{ImageVertex, RenderBundle};
-use crate::render::{BundleToDraw, Canvas, PackedBundle, RenderOptions};
+use crate::render::{BundleToDraw, Canvas, RenderOptions};
 use crate::tile_schema::{TileIndex, TileSchema, WrappingTileIndex};
 use crate::view::MapView;
 
@@ -77,13 +75,7 @@ pub struct RasterTileLayer {
     tile_schema: TileSchema,
     messenger: Option<Arc<dyn Messenger>>,
     attribution: Option<Attribution>,
-    globe_cache: parking_lot::Mutex<Option<GlobeTileCache>>,
     terrain_texture_only: bool,
-}
-
-struct GlobeTileCache {
-    projection: Globe,
-    tiles: std::collections::HashMap<WrappingTileIndex, (Arc<DecodedImage>, Arc<dyn PackedBundle>)>,
 }
 
 /// A reusable source for the raster tiles of a layer.
@@ -133,7 +125,6 @@ impl RasterTileLayer {
             tile_schema,
             messenger,
             attribution: None,
-            globe_cache: Default::default(),
             terrain_texture_only: false,
         }
     }
@@ -154,7 +145,6 @@ impl RasterTileLayer {
             tile_schema,
             messenger: messenger.map(|m| m.into()),
             attribution,
-            globe_cache: Default::default(),
             terrain_texture_only: false,
         }
     }
@@ -164,33 +154,7 @@ impl RasterTileLayer {
         self.tile_container.set_fade_in_duration(duration);
     }
 
-    fn globe_projection(&self, view: &MapView) -> Globe {
-        let bounds = self.tile_schema.world_bounds();
-        let half = std::f64::consts::PI * 6_378_137.0;
-        if (bounds.width() - 2.0 * half).abs() > 1.0
-            || (bounds.height() - 2.0 * half).abs() > 1.0
-            || bounds.x_min().abs() - half > 1.0
-        {
-            return Globe::default();
-        }
-        Globe::for_view(view)
-    }
-
     fn visible_tile_indices(&self, view: &MapView) -> Vec<WrappingTileIndex> {
-        if self.globe_projection(view).active() {
-            if let Some((z, _)) = self
-                .tile_schema
-                .lods()
-                .filter(|(z, _)| *z <= 2)
-                .max_by_key(|(z, _)| *z)
-            {
-                let n = 1i32 << z;
-                return (0..n)
-                    .flat_map(|y| (0..n).map(move |x| WrappingTileIndex::new(x, y, z)))
-                    .collect();
-            }
-        }
-
         let Some(tile_iter) = self.tile_schema.iter_tiles(view) else {
             return Vec::new();
         };
@@ -286,91 +250,6 @@ impl RasterTileLayer {
             .collect();
 
         canvas.draw_bundles(&to_render, RenderOptions::default());
-    }
-
-    fn draw_globe(
-        &self,
-        canvas: &mut dyn Canvas,
-        projection: Globe,
-        indices: &[WrappingTileIndex],
-    ) {
-        let mut cache = self.globe_cache.lock();
-        if cache.as_ref().is_none_or(|c| c.projection != projection) {
-            *cache = Some(GlobeTileCache {
-                projection,
-                tiles: Default::default(),
-            });
-        }
-        let cache = cache.as_mut().unwrap();
-        cache.tiles.retain(|index, _| indices.contains(index));
-        for &index in indices {
-            let (image, uv_scale, uv_x, uv_y) =
-                if let Some(image) = self.tile_container.tile_provider.image(index) {
-                    (image, 1.0, 0.0, 0.0)
-                } else if let Some(image) = self
-                    .tile_container
-                    .tile_provider
-                    .image(WrappingTileIndex::new(0, 0, 0))
-                {
-                    let scale = 1.0 / (1u32 << index.z) as f32;
-                    (image, scale, index.x as f32 * scale, index.y as f32 * scale)
-                } else {
-                    continue;
-                };
-            if cache
-                .tiles
-                .get(&index)
-                .is_some_and(|(old, _)| Arc::ptr_eq(old, &image))
-            {
-                continue;
-            }
-            let Some(bounds) = self.tile_schema.tile_bbox(index) else {
-                continue;
-            };
-            let mut vertices = Vec::new();
-            let mut triangles = Vec::new();
-            const N: u32 = 32;
-            for row in 0..=N {
-                for col in 0..=N {
-                    let u = col as f64 / N as f64;
-                    let v = row as f64 / N as f64;
-                    vertices.push(ImageVertex {
-                        position: projection.project([
-                            (bounds.x_min() + u * bounds.width()) as f32,
-                            (bounds.y_max() - v * bounds.height()) as f32,
-                            0.0,
-                        ]),
-                        opacity: 1.0,
-                        tex_coords: [uv_x + u as f32 * uv_scale, uv_y + v as f32 * uv_scale],
-                        offset: [0.0; 2],
-                    });
-                }
-            }
-            for row in 0..N {
-                for col in 0..N {
-                    let a = row * (N + 1) + col;
-                    let b = a + N + 1;
-                    triangles.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
-                }
-            }
-            let mut bundle = RenderBundle::default();
-            if bundle
-                .add_image_mesh(image.clone(), vertices, triangles)
-                .is_ok()
-            {
-                cache
-                    .tiles
-                    .insert(index, (image, canvas.pack_bundle(&bundle).into()));
-            }
-        }
-        let bundles: Vec<_> = cache
-            .tiles
-            .values()
-            .map(|(_, b)| BundleToDraw::new(b.as_ref(), 1.0, Vector2::default()))
-            .collect();
-        if !bundles.is_empty() {
-            canvas.draw_bundles(&bundles, RenderOptions::default());
-        }
     }
 
     fn request_redraw(&self) {
@@ -593,12 +472,6 @@ impl Layer for RasterTileLayer {
             return;
         }
 
-        let projection = self.globe_projection(view);
-        if projection.active() {
-            self.draw_globe(canvas, projection, &exact_indices);
-            return;
-        }
-
         let needs_more_exact_pack_frames = self
             .tile_container
             .tile_provider
@@ -648,13 +521,7 @@ impl Layer for RasterTileLayer {
             self.prioritize_center_tiles(&mut exact_indices, view);
         }
 
-        let fallback_indices = if self.globe_projection(view).active() {
-            if exact_z > 0 {
-                vec![WrappingTileIndex::new(0, 0, 0)]
-            } else {
-                Vec::new()
-            }
-        } else if exact_missing {
+        let fallback_indices = if exact_missing {
             self.fallback_tile_indices(view, exact_z)
         } else {
             Vec::new()
@@ -693,7 +560,6 @@ impl Layer for RasterTileLayer {
     }
 
     fn reset_renderer_cache(&mut self) {
-        *self.globe_cache.lock() = None;
         self.tile_container.reset_renderer_cache();
         self.tile_container.tile_provider.reset_renderer_cache();
     }
@@ -701,7 +567,6 @@ impl Layer for RasterTileLayer {
     fn trim_memory(&mut self, aggressive: bool) {
         self.tile_container.tile_provider.trim_memory(aggressive);
         if aggressive {
-            *self.globe_cache.lock() = None;
             self.tile_container.trim_memory();
         }
     }

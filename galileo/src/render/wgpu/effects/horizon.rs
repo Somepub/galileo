@@ -3,6 +3,7 @@ use nalgebra::Rotation3;
 use wgpu::util::DeviceExt;
 use wgpu::{BindGroupLayout, Device, Queue, RenderPass, RenderPipeline, TextureFormat};
 
+use crate::render::wgpu::map_shader;
 use crate::render::wgpu::pipelines::default_targets;
 use crate::render::wgpu::{WgpuVertexBuffers, pipelines};
 use crate::{Color, MapView};
@@ -77,7 +78,7 @@ impl HorizonPipeline {
         options: HorizonOptions,
     ) -> Self {
         let buffers = [Some(HorizonVertex::wgpu_desc())];
-        let shader = device.create_shader_module(wgpu::include_wgsl!("./shaders/horizon.wgsl"));
+        let shader = device.create_shader_module(map_shader!("./shaders/horizon.wgsl"));
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Horizon uniform buffer"),
@@ -141,9 +142,7 @@ impl HorizonPipeline {
         let Some(position) = view.projected_position() else {
             return;
         };
-        let horizon_distance = (view.size().half_width().min(view.size().half_height())
-            * view.resolution()
-            * view.horizon_k()) as f32;
+        let horizon_distance = view.sky_distance() as f32;
         let translate = nalgebra::Translation3::new(position.x() as f32, position.y() as f32, 0.0)
             .to_homogeneous();
         let scale = nalgebra::Scale3::new(horizon_distance, horizon_distance, horizon_distance)

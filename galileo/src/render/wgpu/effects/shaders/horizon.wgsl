@@ -1,18 +1,8 @@
 // Vertex shader
 
-struct ViewUniform {
-    view_proj: mat4x4<f32>,
-    view_rotation: mat4x4<f32>,
-    inv_screen_size: vec2<f32>,
-    resolution: f32,
-}
-
 struct HorizonUniform {
     transform: mat4x4<f32>,
 }
-
-@group(0) @binding(0)
-var<uniform> transform: ViewUniform;
 
 @group(1) @binding(0)
 var<uniform> horizon: HorizonUniform;
@@ -33,6 +23,8 @@ fn vs_main(
 ) -> VertexOutput {
     var out: VertexOutput;
     var color = vec4<f32>(model.color) / 255.0;
+    // There is no flat horizon around a globe.
+    color.a = color.a * clamp(3.0 - transform.globe_blend / 0.15, 0.0, 1.0);
     out.color = color;
 
     let map_position = horizon.transform * vec4<f32>(model.position, 1.0);

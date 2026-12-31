@@ -1,12 +1,48 @@
 use galileo_types::cartesian::Rect;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::RenderBundle;
 use super::screen_set::ScreenSetData;
-use super::world_set::PolyVertex;
+use super::world_set::{ImageInfo, ImageMeshInfo, ImageVertex, PolyVertex};
+use crate::globe;
 use crate::layer::scene_layer::TerrainSurface;
 
 impl RenderBundle {
+    /// Splits long edges so that the bundle follows the curvature of the globe.
+    ///
+    /// The shape of the bundle on a flat map does not change. Most of the bundles are small enough and are returned
+    /// as they are.
+    pub(crate) fn for_globe(&self) -> Cow<'_, Self> {
+        if !cfg!(feature = "scene-3d") {
+            return Cow::Borrowed(self);
+        }
+        let world = &self.world_set;
+        let mesh = &world.poly_tessellation;
+        let long_polygons = mesh.indices.as_chunks::<3>().0.iter().any(|triangle| {
+            let [a, b, c] = triangle.map(|i| mesh.vertices[i as usize]);
+            [(a, b), (b, c), (c, a)]
+                .iter()
+                .any(|(a, b)| edge_length(*a, *b) > globe::MAX_EDGE)
+        });
+        if !long_polygons && !world.images.iter().any(|image| image_steps(image) > 1) {
+            return Cow::Borrowed(self);
+        }
+
+        let mut bundle = self.clone();
+        let world = &mut bundle.world_set;
+        subdivide(&mut world.poly_tessellation, globe::MAX_EDGE, |_| true);
+        if let Some(clip) = &mut world.clip_area {
+            subdivide(clip, globe::MAX_EDGE, |_| true);
+        }
+        let (images, large): (Vec<_>, Vec<_>) = std::mem::take(&mut world.images)
+            .into_iter()
+            .partition(|image| image_steps(image) <= 1);
+        world.images = images;
+        world.meshes.extend(large.iter().map(image_mesh));
+        Cow::Owned(bundle)
+    }
+
     pub(crate) fn terrain_bounds(&self) -> Option<Rect> {
         let world = &self.world_set;
         let positions = world
@@ -149,6 +185,59 @@ fn sample(
     }
 }
 
+fn edge_length(a: PolyVertex, b: PolyVertex) -> f64 {
+    let dx = f64::from(a.position[0]) - f64::from(b.position[0]);
+    let dy = f64::from(a.position[1]) - f64::from(b.position[1]);
+    dx.hypot(dy)
+}
+
+/// Number of parts to split each side of the image into.
+fn image_steps(image: &ImageInfo) -> u32 {
+    let vertices = &image.vertices;
+    let length = [(0, 1), (0, 2), (1, 3), (2, 3)]
+        .into_iter()
+        .map(|(a, b)| {
+            let [a, b] = [a, b].map(|i: usize| vertices[i].position.map(f64::from));
+            (a[0] - b[0]).hypot(a[1] - b[1])
+        })
+        .fold(0.0, f64::max);
+    ((length / globe::MAX_EDGE - 1e-3).ceil().clamp(1.0, 128.0)) as u32
+}
+
+fn image_mesh(image: &ImageInfo) -> ImageMeshInfo {
+    let steps = image_steps(image);
+    let [a, b, c, d] = image.vertices;
+    let mix = |a: f32, b: f32, k: f64| (f64::from(a) + (f64::from(b) - f64::from(a)) * k) as f32;
+    let mix_vertex = |a: ImageVertex, b: ImageVertex, k: f64| ImageVertex {
+        position: std::array::from_fn(|i| mix(a.position[i], b.position[i], k)),
+        opacity: mix(a.opacity, b.opacity, k),
+        tex_coords: std::array::from_fn(|i| mix(a.tex_coords[i], b.tex_coords[i], k)),
+        offset: std::array::from_fn(|i| mix(a.offset[i], b.offset[i], k)),
+    };
+    let mut vertices = Vec::with_capacity((steps as usize + 1).pow(2));
+    for row in 0..=steps {
+        let k = f64::from(row) / f64::from(steps);
+        let (left, right) = (mix_vertex(a, b, k), mix_vertex(c, d, k));
+        vertices.extend(
+            (0..=steps).map(|col| mix_vertex(left, right, f64::from(col) / f64::from(steps))),
+        );
+    }
+    let mut indices = Vec::with_capacity((steps as usize).pow(2) * 6);
+    for row in 0..steps {
+        for col in 0..steps {
+            let first = row * (steps + 1) + col;
+            let next = first + steps + 1;
+            indices.extend([first, first + 1, next, first + 1, next + 1, next]);
+        }
+    }
+    ImageMeshInfo {
+        store_index: image.store_index,
+        vertices,
+        indices,
+        depth_test: false,
+    }
+}
+
 fn midpoint(a: PolyVertex, b: PolyVertex) -> PolyVertex {
     PolyVertex {
         position: std::array::from_fn(|i| (a.position[i] + b.position[i]) * 0.5),
@@ -175,25 +264,19 @@ fn subdivide(
     let mut edges = HashMap::new();
     let mut pending = std::mem::take(&mut mesh.indices);
     let mut result = Vec::with_capacity(pending.len());
-    let distance = |a: PolyVertex, b: PolyVertex| {
-        let dx = f64::from(a.position[0]) - f64::from(b.position[0]);
-        let dy = f64::from(a.position[1]) - f64::from(b.position[1]);
-        dx.hypot(dy)
-    };
     while let Some(c) = pending.pop() {
         let (Some(b), Some(a)) = (pending.pop(), pending.pop()) else {
             break;
         };
         let pairs = [(a, b, c), (b, c, a), (c, a, b)];
         let Some((a, b, c)) = pairs.into_iter().max_by(|(a, b, _), (c, d, _)| {
-            distance(mesh.vertices[*a as usize], mesh.vertices[*b as usize]).total_cmp(&distance(
-                mesh.vertices[*c as usize],
-                mesh.vertices[*d as usize],
-            ))
+            edge_length(mesh.vertices[*a as usize], mesh.vertices[*b as usize]).total_cmp(
+                &edge_length(mesh.vertices[*c as usize], mesh.vertices[*d as usize]),
+            )
         }) else {
             unreachable!()
         };
-        if distance(mesh.vertices[a as usize], mesh.vertices[b as usize]) <= spacing
+        if edge_length(mesh.vertices[a as usize], mesh.vertices[b as usize]) <= spacing
             || mesh.vertices.len() >= limit
         {
             result.extend([a, b, c]);

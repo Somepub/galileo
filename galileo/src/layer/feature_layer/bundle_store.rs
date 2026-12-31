@@ -117,7 +117,7 @@ impl BundleStore {
             draped.drape_on_terrain(surface);
             canvas.pack_bundle(&draped)
         } else {
-            canvas.pack_bundle(bundle)
+            canvas.pack_bundle(&bundle.for_globe())
         }
     }
 

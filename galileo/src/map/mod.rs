@@ -102,9 +102,12 @@ impl Map {
             return;
         };
         let elevation = if self.view.dimension() == crate::MapDimension::ThreeD {
-            self.terrain_elevation(position.x(), position.y())
-                .map(f64::from)
-                .unwrap_or(0.0)
+            self.terrain_surface().map_or(0.0, |surface| {
+                // Keeps the elevation while the terrain below the camera is loading, otherwise the map would jump.
+                surface
+                    .elevation_at(position.x(), position.y())
+                    .map_or(position.z(), f64::from)
+            })
         } else {
             0.0
         };
@@ -286,7 +289,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scene-3d"))]
 mod terrain_tests {
     use super::Map;
     use crate::{

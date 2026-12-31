@@ -5,6 +5,7 @@ use wgpu::{BindGroup, BindGroupLayout, Device, RenderPass, RenderPipeline, Textu
 
 use super::image::WgpuImage;
 use crate::render::render_bundle::screen_set::ScreenSetImageVertex;
+use crate::render::wgpu::map_shader;
 use crate::render::wgpu::pipelines::{default_pipeline_descriptor, default_targets};
 use crate::render::wgpu::{DisplayInstance, WgpuTexture};
 
@@ -48,8 +49,7 @@ impl ScreenSetImagePipeline {
             Some(ScreenSetImageVertex::wgpu_desc()),
             Some(DisplayInstance::wgpu_desc()),
         ];
-        let shader =
-            device.create_shader_module(wgpu::include_wgsl!("./shaders/screen_set_image.wgsl"));
+        let shader = device.create_shader_module(map_shader!("./shaders/screen_set_image.wgsl"));
 
         let targets = default_targets(format);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -92,7 +92,7 @@ impl ScreenSetImagePipeline {
         WgpuImage {
             texture,
             vertex_buffer,
-            mesh_indices: None,
+            mesh: None,
         }
     }
 

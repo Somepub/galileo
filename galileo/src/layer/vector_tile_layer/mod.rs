@@ -15,7 +15,9 @@ use galileo_types::impls::{ClosedContour, Polygon};
 use parking_lot::Mutex;
 pub use vector_tile::VectorTile;
 
+use crate::Color;
 use crate::expr::{ColorExpr, EmptyExprFeature, ExprView};
+use crate::globe::Globe;
 use crate::layer::Layer;
 use crate::layer::attribution::Attribution;
 use crate::layer::scene_layer::TerrainSurface;
@@ -50,6 +52,7 @@ pub struct VectorTileLayer {
     displayed_tiles: TilesContainer<VtStyleId, VectorTileProvider>,
     prev_background: Mutex<Option<PreviousBackground>>,
     terrain_cache: Mutex<terrain::TerrainCache>,
+    globe_background: Mutex<Option<(Color, Arc<dyn PackedBundle>)>>,
     attribution: Option<Attribution>,
 }
 
@@ -195,6 +198,7 @@ impl Layer for VectorTileLayer {
 
     fn reset_renderer_cache(&mut self) {
         self.terrain_cache.lock().clear();
+        *self.globe_background.lock() = None;
         self.displayed_tiles.reset_renderer_cache();
         self.tile_provider.reset_renderer_cache();
     }
@@ -239,6 +243,7 @@ impl VectorTileLayer {
             displayed_tiles: TilesContainer::new(tile_schema, tile_provider),
             prev_background: Default::default(),
             terrain_cache: Default::default(),
+            globe_background: Default::default(),
             attribution,
         }
     }
@@ -391,9 +396,14 @@ impl VectorTileLayer {
         &self,
         view: &MapView,
         canvas: &mut dyn Canvas,
-    ) -> Option<Box<dyn PackedBundle>> {
+    ) -> Option<Arc<dyn PackedBundle>> {
         let mut bundle = RenderBundle::new(view.dpi_scale_factor());
-        let bbox = view.get_bbox()?;
+        let globe = Globe::for_view(view).active();
+        let bbox = if globe {
+            self.tile_schema.world_bounds()
+        } else {
+            view.get_bbox()?
+        };
         let bounds = Polygon::new(
             ClosedContour::new(vec![
                 Point3::new(bbox.x_min(), bbox.y_min(), 0.0),
@@ -431,9 +441,20 @@ impl VectorTileLayer {
             None => new_color,
         };
 
+        // The background of the whole globe does not depend on the position of the view.
+        let mut globe_background = self.globe_background.lock();
+        if globe
+            && let Some((cached_color, bundle)) = &*globe_background
+            && *cached_color == color
+        {
+            return Some(bundle.clone());
+        }
+
         bundle.add_polygon(&bounds, &PolygonPaint { color }, view.resolution());
 
-        Some(canvas.pack_bundle(&bundle))
+        let packed: Arc<dyn PackedBundle> = canvas.pack_bundle(&bundle.for_globe()).into();
+        *globe_background = globe.then(|| (color, packed.clone()));
+        Some(packed)
     }
 
     /// Returns the reference to the layer's tile provider.
@@ -464,6 +485,7 @@ mod tests {
             displayed_tiles: TilesContainer::new(tile_schema, provider),
             prev_background: Default::default(),
             terrain_cache: Default::default(),
+            globe_background: Default::default(),
             attribution: None,
         }
     }

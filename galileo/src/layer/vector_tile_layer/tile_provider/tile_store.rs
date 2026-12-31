@@ -30,7 +30,8 @@ pub enum PreparedTileState {
     Loaded(Arc<RenderBundle>),
     Packed {
         packed: Arc<dyn PackedBundle>,
-        source: Arc<RenderBundle>,
+        /// Kept to drape the tile over a terrain. Always `None` without the `scene-3d` feature.
+        source: Option<Arc<RenderBundle>>,
     },
     Error {
         retry_at: Option<Instant>,
@@ -98,7 +99,11 @@ impl Weighter<(TileIndex, VtStyleId), TileStoreEntry> for TileWeighter {
             PreparedTileState::Loaded(v) => v.world_set.approx_buffer_size() as u64,
             PreparedTileState::Packed { packed, source } => packed
                 .memory_size_bytes()
-                .saturating_add(source.world_set.approx_buffer_size() as u64)
+                .saturating_add(
+                    source
+                        .as_ref()
+                        .map_or(0, |source| source.world_set.approx_buffer_size() as u64),
+                )
                 .max(1),
             _ => AVG_TILE_SIZE as u64,
         }
@@ -256,9 +261,8 @@ impl TileStore {
             .get(&(index, style_id))
             .or_else(|| self.processed.get(&(index, style_id)))?;
         match &entry.prepared_tile {
-            PreparedTileState::Loaded(source) | PreparedTileState::Packed { source, .. } => {
-                Some(source.clone())
-            }
+            PreparedTileState::Loaded(source) => Some(source.clone()),
+            PreparedTileState::Packed { source, .. } => source.clone(),
             _ => None,
         }
     }
@@ -405,7 +409,7 @@ mod tests {
     fn tile_with_size(size: u64) -> PreparedTileState {
         PreparedTileState::Packed {
             packed: Arc::new(SizedBundle(size)),
-            source: Arc::new(RenderBundle::default()),
+            source: None,
         }
     }
 

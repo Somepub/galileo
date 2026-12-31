@@ -1,15 +1,5 @@
 // Vertex shader
 
-struct ViewUniform {
-    view_proj: mat4x4<f32>,
-    view_rotation: mat4x4<f32>,
-    inv_screen_size: vec2<f32>,
-    resolution: f32,
-}
-
-@group(0) @binding(0)
-var<uniform> transform: ViewUniform;
-
 struct VertexInput {
     @location(0) position: vec2<f32>,
     @location(1) color: vec4<u32>,
@@ -40,12 +30,13 @@ fn vs_main(
     out.color = color;
     out.shaft = vec3<f32>(0.0);
 
-    var point_position = transform.view_proj * vec4<f32>(screen_set.anchor, 1.0);
+    var point_position = project_map(screen_set.anchor, vec2<f32>(0.0)).clip;
     var position_normalized = point_position / point_position[3];
 
     var local = vertex.position;
     if vertex.segment.z > 0.0 {
-        let start = transform.view_proj * vec4<f32>(screen_set.anchor.xy - vertex.segment.xy, screen_set.anchor.z - vertex.segment_height, 1.0);
+        let start_position = screen_set.anchor - vec3<f32>(vertex.segment.xy, vertex.segment_height);
+        let start = project_map(start_position, vec2<f32>(0.0)).clip;
         let delta = (position_normalized.xy - start.xy / start.w) / (2.0 * transform.inv_screen_size);
         let clearance = vertex.segment.z;
         let available = length(delta) - 2.0 * clearance;

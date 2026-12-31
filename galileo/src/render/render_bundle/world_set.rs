@@ -41,6 +41,8 @@ pub(crate) struct ImageMeshInfo {
     pub(crate) store_index: usize,
     pub(crate) vertices: Vec<ImageVertex>,
     pub(crate) indices: Vec<u32>,
+    /// Whether the mesh hides other meshes behind it. Otherwise it is drawn over them like a flat image.
+    pub(crate) depth_test: bool,
 }
 
 #[repr(C)]
@@ -186,6 +188,7 @@ impl WorldRenderSet {
             store_index,
             vertices,
             indices,
+            depth_test: true,
         });
     }
 
